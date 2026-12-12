@@ -107,6 +107,8 @@ pub struct Gpu {
     approx_default: u32,
     /// Compiled pipelines kept between runs (`GpuOptions::pipeline_cache`), where the backend has such a cache.
     pipeline_cache: Option<std::sync::Arc<crate::pipeline_cache::PipelineCache>>,
+    // 仅约束共享队列的加速结构提交/回读与宿主绘制，不覆盖着色器编译和 CPU 建场。
+    transfer_gate: std::sync::Arc<std::sync::Mutex<()>>,
     /// Kernel source (hardware or software traversal spliced in); scenes with material functions get their own module.
     source: std::sync::Arc<String>,
     /// The kernel as written: a scene without features that change the source or functions of its own.
@@ -1050,7 +1052,7 @@ impl Gpu {
             dlss_sdk,
             #[cfg(dlss)]
             dlss_rr,
-            instance, adapter, timestamps, tier, subgroups, max_stage_storage_buffers, device, queue, adapter_info, whole_tables, switches, approx, approx_default: approx, pipeline_cache, source: std::sync::Arc::new(src), module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), warming: Default::default(), layout, live_layout, no_live, no_live_bufs, no_grid_view, grid_layout, fill: Default::default(), weigh: Default::default(), hwrt, pages: Default::default(), streams: Default::default(), tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl, tl_pipelines: Default::default(), kernel_passes: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(),
+            instance, adapter, timestamps, tier, subgroups, max_stage_storage_buffers, device, queue, adapter_info, whole_tables, switches, approx, approx_default: approx, pipeline_cache, transfer_gate: Default::default(), source: std::sync::Arc::new(src), module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), warming: Default::default(), layout, live_layout, no_live, no_live_bufs, no_grid_view, grid_layout, fill: Default::default(), weigh: Default::default(), hwrt, pages: Default::default(), streams: Default::default(), tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl, tl_pipelines: Default::default(), kernel_passes: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(),
         })
     }
 
@@ -1075,6 +1077,11 @@ impl Gpu {
     /// 对一次建场、预热或多管线编译合并持久化，不改变编译和提交顺序。
     pub fn pipeline_batch(&self) -> Option<crate::pipeline_cache::CacheBatch> {
         self.pipeline_cache.as_ref().map(|cache| cache.batch())
+    }
+
+    /// 外部视口使用 try_lock，忙时推迟一次重绘，不阻塞窗口消息处理。
+    pub fn transfer_gate(&self) -> std::sync::Arc<std::sync::Mutex<()>> {
+        self.transfer_gate.clone()
     }
 
     /// The pipeline cache for the descriptor of a pipeline about to be made (None: nothing is kept between runs).
@@ -1448,6 +1455,7 @@ impl Gpu {
                 }));
                 let mut enc = d.create_command_encoder(&Default::default());
                 enc.build_acceleration_structures(entries.iter(), std::iter::empty::<&wgpu::Tlas>());
+                let _guard = self.transfer_gate.lock().unwrap_or_else(|e| e.into_inner());
                 self.queue.submit([enc.finish()]);
                 drop(entries);
                 // (The size a structure compacts to is read back when its build is done: the wait hands it over.)
@@ -1467,6 +1475,7 @@ impl Gpu {
             // The last compacted copies are done before the TLAS is built over them: they are the queue's own writes,
             // which go with whatever is submitted next, and on Metal a TLAS built in another submit than a BLAS it
             // references, before that one is done, can see it unbuilt (`build_top`).
+            let _guard = self.transfer_gate.lock().unwrap_or_else(|e| e.into_inner());
             if a.packed.contains(&true) {
                 self.queue.submit([]);
                 self.device.poll(wgpu::PollType::wait_indefinitely())?;
@@ -1613,8 +1622,11 @@ impl Gpu {
         // The skinning pass, a job each mesh that deforms: under hardware traversal (it writes the BLASes' input too),
         // and under software traversal where such a mesh is a unit.
         let skin = (!scene.retained.skinned.is_empty() && (accel.is_some() || scene.units.is_some())).then(|| self.skin_pass(scene, &b_vertices, scene.units.is_some().then_some((&words.buffer, &bg_parts.leaves))));
-        self.queue.submit([]);
-        self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        {
+            let _guard = self.transfer_gate.lock().unwrap_or_else(|e| e.into_inner());
+            self.queue.submit([]);
+            self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        }
         timings.push(("upload_ms".into(), t0.elapsed().as_secs_f64() * 1000.0));
         // (The scene's own pipelines, made above: particles, grid programs.)
         self.save_pipeline_cache();
