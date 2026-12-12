@@ -190,6 +190,30 @@ impl super::InstanceShared {
     }
 }
 
+// Vulkan 允许直接提供容量和输出数组。避免 Windows 加载器为“仅查询数量”
+// 再扫描一次。容量只是首轮猜测，绝不是限制；INCOMPLETE 交回 ash 完整枚举。
+#[cfg(target_os = "windows")]
+fn enumerate_once<T: Default>(
+    capacity: u32,
+    query: impl FnOnce(&mut u32, *mut T) -> vk::Result,
+    fallback: impl FnOnce() -> Result<Vec<T>, vk::Result>,
+) -> Result<Vec<T>, vk::Result> {
+    if std::env::var_os("THREERT_STANDARD_ENUM").is_some() {
+        return fallback();
+    }
+    let mut values = Vec::new();
+    values.resize_with(capacity as usize, T::default);
+    let mut count = capacity;
+    match query(&mut count, values.as_mut_ptr()) {
+        vk::Result::SUCCESS if count <= capacity => {
+            values.truncate(count as usize);
+            Ok(values)
+        }
+        vk::Result::SUCCESS | vk::Result::INCOMPLETE => fallback(),
+        other => Err(other),
+    }
+}
+
 impl super::Instance {
     pub fn shared_instance(&self) -> &super::InstanceShared {
         &self.shared
@@ -201,6 +225,21 @@ impl super::Instance {
     ) -> Result<Vec<vk::ExtensionProperties>, crate::InstanceError> {
         let instance_extensions = {
             profiling::scope!("vkEnumerateInstanceExtensionProperties");
+            #[cfg(target_os = "windows")]
+            {
+                let _timer = super::DriverTimer::begin(if layer_name.is_some() {
+                    "layer_extensions"
+                } else {
+                    "extensions"
+                });
+                enumerate_once(128, |count, out| {
+                    // SAFETY: 名称在调用期间有效，out 指向 count 个已初始化的属性。
+                    unsafe { (entry.fp_v1_0().enumerate_instance_extension_properties)(
+                        layer_name.map_or(core::ptr::null(), CStr::as_ptr), count, out,
+                    ) }
+                }, || unsafe { entry.enumerate_instance_extension_properties(layer_name) })
+            }
+            #[cfg(not(target_os = "windows"))]
             unsafe { entry.enumerate_instance_extension_properties(layer_name) }
         };
         instance_extensions.map_err(|e| {
@@ -639,6 +678,15 @@ impl super::Instance {
 
         let instance_layers = {
             profiling::scope!("vkEnumerateInstanceLayerProperties");
+            #[cfg(target_os = "windows")]
+            {
+                let _timer = super::DriverTimer::begin("layers");
+                enumerate_once(64, |count, out| {
+                    // SAFETY: out 指向 count 个已初始化的层属性，调用期间数组不会移动。
+                    unsafe { (entry.fp_v1_0().enumerate_instance_layer_properties)(count, out) }
+                }, || unsafe { entry.enumerate_instance_layer_properties() })
+            }
+            #[cfg(not(target_os = "windows"))]
             unsafe { entry.enumerate_instance_layer_properties() }
         };
         let instance_layers = instance_layers.map_err(|e| {
