@@ -888,6 +888,16 @@ impl Gpu {
 
     /// `new_async`, with a host's own options instead of the environment's.
     pub async fn new_async_with(options: GpuOptions) -> Result<Gpu> {
+        Self::new_async_notifying(options, |_, _, _, _, _| {}).await
+    }
+
+    /// Notify a native host as soon as the final device is selected, before compiling the tracer.
+    /// Cloned handles can already drive a raster preview while this constructor finishes.
+    /// The host must still handle later initialization errors separately.
+    pub async fn new_async_notifying(
+        options: GpuOptions,
+        ready: impl FnOnce(&wgpu::Instance, &wgpu::Adapter, &wgpu::Device, &wgpu::Queue, bool),
+    ) -> Result<Gpu> {
         let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = backends;
@@ -980,6 +990,7 @@ impl Gpu {
         };
         #[cfg(not(dlss))]
         let (device, queue) = adapter.request_device(&device_desc).await?;
+        ready(&instance, &adapter, &device, &queue, hwrt);
         let pipeline_cache = cache_feature.and_then(|_| crate::pipeline_cache::PipelineCache::open(&device, options.pipeline_cache.as_ref()?, &adapter_info));
         let whole_tables = !merged && !options.table_views_on(merged, cfg!(target_os = "android"));
         let switches = options.kernel;
