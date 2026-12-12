@@ -770,7 +770,13 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     var c_mid = c_self;
     let adapt_ind = adaptive_indirect_on();
     let cap = P.ltile2.w >> 7u;
-    if ((P.ltile2.w & 64u) != 0u && P.ltile2.x > 0u && P.ltile2.y > 0u) {
+    // size.z = frame * 16 + sample. The low four bits never advance at 1 spp.
+    // M limits confidence, not lifetime. Stagger independent proposals across pixels
+    // to break recursive temporal chains without a simultaneous history reset.
+    let frame_index = P.size.z >> 4u;
+    let phase = (pix ^ (pix >> 7u) ^ (pix >> 13u)) + frame_index;
+    let refresh = (phase & 15u) == 0u;
+    if (!refresh && (P.ltile2.w & 64u) != 0u && P.ltile2.x > 0u && P.ltile2.y > 0u) {
         var mv = vec3<f32>(0.0);
         var mv_moving = false;
         if ((!adapt_ind || P.motion.x > 0.5) && motion_len() >= w * h) {
@@ -843,7 +849,7 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                                         r_n2 = pn2;
                                         r_l2 = pl2;
                                         r_ph = ph_c;
-                                        let periodic_recheck = (((pix ^ (pix >> 7u)) + P.size.z) & 3u) == 0u;
+                                        let periodic_recheck = (phase & 3u) == 0u;
                                         r_own = (exact_same || dot(pp - x1, pp - x1) < 1e-4) && (!live_lit || (!anim_surf && !periodic_recheck));
                                     }
                                 }
@@ -939,7 +945,7 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                                             && dot(pn, n1) > 0.98
                                             && abs(dot(n1, pp - x1)) < 0.25 * px_fp + 1e-3
                                             && dot(px2 - x1, px2 - x1) > 64.0 * shift2;
-                                        let periodic_recheck = (((pix ^ (pix >> 7u)) + P.size.z) & 3u) == 0u;
+                                        let periodic_recheck = (phase & 3u) == 0u;
                                         r_own = select(
                                             same_x1 && !live_lit,
                                             (same_x1 && !live_lit) || ((same_x1 || coh_static) && !mv_moving && !anim_surf && (!live_lit || !periodic_recheck)),
