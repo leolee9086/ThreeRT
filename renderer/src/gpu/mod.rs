@@ -904,11 +904,16 @@ impl Gpu {
         let select = async |backends| {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = backends;
+            let timing = std::env::var_os("THREERT_GPU_TIMING").map(|_| std::time::Instant::now());
             let instance = wgpu::Instance::new(desc);
+            let instance_time = timing.map(|t| t.elapsed());
             let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false, compatible_surface: None, ..Default::default()
             }).await?;
+            if let (Some(t), Some(created)) = (timing, instance_time) {
+                eprintln!("gpu_timing instance_us={} adapter_us={}", created.as_micros(), (t.elapsed() - created).as_micros());
+            }
             Ok::<_, wgpu::RequestAdapterError>((instance, adapter))
         };
         // On Windows avoid initializing both native drivers on the common Vulkan RT path.

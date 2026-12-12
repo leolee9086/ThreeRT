@@ -239,6 +239,8 @@ impl Surface for NativeSurface {
         }
 
         let result = {
+            #[cfg(target_os = "windows")]
+            let _timer = crate::vulkan::DriverTimer::begin("create_swapchain");
             profiling::scope!("vkCreateSwapchainKHR");
             unsafe { functor.create_swapchain(&info, None) }
         };

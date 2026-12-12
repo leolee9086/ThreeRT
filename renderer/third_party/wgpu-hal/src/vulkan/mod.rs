@@ -536,6 +536,27 @@ struct DeviceShared {
     drop_guard: Option<crate::DropGuard>,
 }
 
+// 只测宿主到驱动的调用耗时；不用 GPU 时间戳，也不增加队列同步。
+#[cfg(target_os = "windows")]
+struct DriverTimer(Option<(&'static str, std::time::Instant)>);
+
+#[cfg(target_os = "windows")]
+impl DriverTimer {
+    fn begin(name: &'static str) -> Self {
+        Self(std::env::var_os("THREERT_GPU_TIMING").map(|_| (name, std::time::Instant::now())))
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DriverTimer {
+    fn drop(&mut self) {
+        if let Some((name, start)) = self.0 {
+            use std::io::Write;
+            let _ = std::writeln!(std::io::stderr(), "gpu_timing driver_{name}_us={}", start.elapsed().as_micros());
+        }
+    }
+}
+
 impl Drop for DeviceShared {
     fn drop(&mut self) {
         for &raw in self.render_passes.lock().values() {
@@ -546,6 +567,8 @@ impl Drop for DeviceShared {
                 .destroy_descriptor_set_layout(self.empty_descriptor_set_layout, None)
         };
         if self.drop_guard.is_none() {
+            #[cfg(target_os = "windows")]
+            let _timer = DriverTimer::begin("destroy_device");
             unsafe { self.raw.destroy_device(None) };
         }
     }

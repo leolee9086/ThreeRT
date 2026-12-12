@@ -832,6 +832,8 @@ impl super::Instance {
 
             unsafe {
                 profiling::scope!("vkCreateInstance");
+                #[cfg(target_os = "windows")]
+                let _timer = super::DriverTimer::begin("create_instance");
                 entry.create_instance(&create_info, None)
             }
             .map_err(|e| {

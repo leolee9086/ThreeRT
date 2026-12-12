@@ -3033,6 +3033,8 @@ impl super::Adapter {
             .enabled_extension_names(&str_pointers);
         let info = enabled_phd_features.add_to_device_create(pre_info);
         let raw_device = {
+            #[cfg(target_os = "windows")]
+            let _timer = super::DriverTimer::begin("create_device");
             profiling::scope!("vkCreateDevice");
             unsafe {
                 self.instance
