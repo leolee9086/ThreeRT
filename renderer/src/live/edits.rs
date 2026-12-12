@@ -1727,7 +1727,7 @@ impl LiveCore {
     /// The pages after textures were placed in them (`Gpu::place_texture`): every texture's rows (`info`, if one was
     /// placed) in the texture table, the kernel's variant that samples textures, and the bind groups again where the
     /// pages (`view`) or the table are another resource now.
-    fn apply_pages(&mut self, info: Option<std::sync::Arc<Vec<[f32; 4]>>>, view: Option<wgpu::TextureView>) {
+    pub(super) fn apply_pages(&mut self, info: Option<std::sync::Arc<Vec<[f32; 4]>>>, view: Option<wgpu::TextureView>) {
         let mut rebind = false;
         if let Some(view) = view {
             self.sc.up.bg_parts.tex_view = view;
