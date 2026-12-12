@@ -898,14 +898,28 @@ impl Gpu {
         options: GpuOptions,
         ready: impl FnOnce(&wgpu::Instance, &wgpu::Adapter, &wgpu::Device, &wgpu::Queue, bool),
     ) -> Result<Gpu> {
-        let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = backends;
-        let instance = wgpu::Instance::new(desc);
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None, ..Default::default() })
-            .await
-            .map_err(|e| anyhow!("no GPU adapter: {e}"))?;
+        let explicit = wgpu::Backends::from_env();
+        let select = async |backends| {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = backends;
+            let instance = wgpu::Instance::new(desc);
+            let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false, compatible_surface: None, ..Default::default()
+            }).await?;
+            Ok::<_, wgpu::RequestAdapterError>((instance, adapter))
+        };
+        // On Windows avoid initializing both native drivers on the common Vulkan RT path.
+        // Respect explicit backend selection, and retain the normal selection for other systems.
+        let selected = if cfg!(target_os = "windows") && explicit.is_none() {
+            match select(wgpu::Backends::VULKAN).await {
+                Ok(pair) if pair.1.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) => Ok(pair),
+                _ => select(wgpu::Backends::PRIMARY).await,
+            }
+        } else {
+            select(explicit.unwrap_or(wgpu::Backends::PRIMARY)).await
+        };
+        let (instance, adapter) = selected.map_err(|e| anyhow!("no GPU adapter: {e}"))?;
         let adapter_info = adapter.get_info();
         let al = adapter.limits();
         // The defaults, lowered where the adapter cannot meet them (the iOS Simulator's GPU allows 15 inter-stage
