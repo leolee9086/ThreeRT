@@ -51,6 +51,8 @@ use std::time::Duration;
 use web_time::Instant;
 
 mod edits;
+mod surface_edit;
+pub use surface_edit::{SurfaceId, SurfaceFactors};
 mod frame;
 mod frame_gen;
 #[cfg(dlss)]
