@@ -506,7 +506,14 @@ fn tex(id: i32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
 
 fn mesh_uv(a: TriAttr, m: Material, u: f32, v: f32) -> vec2<f32> {
     let w = 1.0 - u - v;
-    return (vec2<f32>(a.n0.w, a.n1.w) * w + vec2<f32>(a.n2.w, a.uv.x) * u + a.uv.yz * v) * m.uv.xy + m.uv2.xy;
+    let source = vec2<f32>(a.n0.w, a.n1.w) * w + vec2<f32>(a.n2.w, a.uv.x) * u + a.uv.yz * v;
+    return mapped_uv(source, m);
+}
+fn mapped_uv(source: vec2<f32>, m: Material) -> vec2<f32> {
+    let q = source * m.uv.xy;
+    if (m.uv2.z == 0.0) { return q + m.uv2.xy; }
+    let c = cos(m.uv2.z); let s = sin(m.uv2.z);
+    return vec2<f32>(c*q.x-s*q.y, s*q.x+c*q.y) + m.uv2.xy;
 }
 
 // The square of a triangle's texel density (texture-UV units per metre, incl. material repeat) as the two it is the
@@ -754,7 +761,14 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     let near = cur_depth == 0u || mirror_path;
     let fast_b = fast_bounce_on();
     let fast_sec = fast_b && !near;
-    let uv = mesh_uv(a, m, h.u, h.v);
+    var uv = mesh_uv(a, m, h.u, h.v);
+    let editable = m.tex1.w == 0 && m.mp[7].w == 1.0;
+    if (editable && m.mp[7].y > 0.0) {
+        let axis = abs(ng);
+        var plane = p.xy;
+        if (axis.x > max(axis.y, axis.z)) { plane = p.zy; } else if (axis.y > axis.z) { plane = p.xz; }
+        uv = mapped_uv(plane, m);
+    }
     let density = mesh_density(e1, e2, a, m);
     let fp = max(width, 1e-7);
     let lod = mesh_lod(density, fp * fp, max(abs(dot(ng, d)), 1e-3)) - LOD_BIAS + select(0.0, 2.5, fast_sec);
@@ -780,6 +794,10 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
             if (m.tex0.z >= 0) { rough *= tex(m.tex0.z, uv, lod).g; }
             if (m.tex0.w >= 0) { metal *= tex(m.tex0.w, uv, lod).b; }
         }
+    }
+    if (has(F_TEX) && editable) {
+        if (m.tex1.y >= 0) { base *= mix(1.0, tex(m.tex1.y, uv, lod).r, m.mp[7].x); }
+        if (m.mt[7] >= 0) { spec *= tex(m.mt[7], uv, lod).r; }
     }
     s.emissive = emission(m, uv, lod) * obj_power(a);
     // Where what the surface shows is a display value (`no_tonemap_scale`): to the camera's own ray.

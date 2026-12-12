@@ -1166,7 +1166,7 @@ impl LiveCore {
     /// What a commit's edits left to build above the triangles, in one build (`Gpu::build_top`). False: software
     /// traversal's top tree cannot be made, and the caller rebuilds the scene. Its CPU time is `build_ms`;
     /// THREERT_PROFILE_BLAS=1: its GPU time (the queue drained before and after; frame log `blas`).
-    fn build_top(&mut self, b: gpu::TopBuild) -> bool {
+    pub(super) fn build_top(&mut self, b: gpu::TopBuild) -> bool {
         if !b.any() {
             return true;
         }
@@ -1879,7 +1879,7 @@ impl LiveCore {
     /// (its mask above the triangles; the commit builds what is above them after). Err: the kernel lacks what the
     /// class needs (the scene's first cutout, its first caster with glass among its sections, its first function
     /// on an instance); the caller rebuilds.
-    fn remake_classes(&mut self, world: &World, build: &mut gpu::TopBuild) -> std::result::Result<(), String> {
+    pub(super) fn remake_classes(&mut self, world: &World, build: &mut gpu::TopBuild) -> std::result::Result<(), String> {
         let more = &self.more_features;
         let mats: std::collections::HashSet<u32> = self.sc.tables.reclassed.iter().copied().collect();
         let (features, q) = (self.sc.up.kernel.features, &self.g.queue);

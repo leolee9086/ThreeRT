@@ -4,6 +4,7 @@
 use super::*;
 
 pub(super) struct LoadedScene {
+    pub(super) source_images: Vec<std::sync::Arc<image::RgbaImage>>,
     /// Load phases (parse, bvh, sky, accel build, upload) in ms.
     pub(super) timings: Vec<(String, f64)>,
     /// The meshes' triangles (model space) and their placements, kept on the CPU for picking and selection outlines.
@@ -277,5 +278,5 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
         verts: Holes::new(vertices, vertices + room.tris * 3),
         free_skinned: vec![],
     };
-    Ok((LoadedScene { timings, triangles, extent, pool_tris, dynamic_verts, skins, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
+    Ok((LoadedScene { source_images: sc.textures.iter().map(|t|t.rgba.clone()).collect(), timings, triangles, extent, pool_tris, dynamic_verts, skins, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
 }

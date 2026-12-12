@@ -13,69 +13,206 @@ pub struct SurfaceFactors {
     pub metallic: f32,
     pub roughness: f32,
 }
-/// A reversible replacement owned by one live scene. Discard on scene rebuild.
-#[derive(Debug)]
-pub struct AlbedoLease {
+use super::{World, gpu, scene};
+use std::sync::Arc;
+/// Albedo, normal, roughness(G), metallic(B), emission, AO(R), transmission(R), specular(R).
+#[derive(Clone, Debug)]
+pub struct Coating {
+    pub params: [f32; 4],
+    pub base: [f32; 4],
+    pub emissive: [f32; 3],
+    pub layer: [f32; 4],
+    pub uv: [f32; 4],
+    pub rotation: f32,
+    pub cutoff: f32,
+    pub thin: bool,
+    pub double: bool,
+    pub ao: f32,
+    pub planar: bool,
+    pub maps: [Option<Arc<image::RgbaImage>>; 8],
+}
+/// Original slots are borrowed. Only slots allocated by this state are retired.
+pub struct SurfaceState {
     id: SurfaceId,
-    original: i32,
-    slot: i32,
+    original: scene::GpuMaterial,
+    slots: [i32; 8],
+    pub source: Coating,
+    active: Coating,
+    owned: [i32; 8],
 }
 impl LiveCore {
-    /// Allocate only after resolving the material. Original (possibly shared) slots stay intact.
-    pub fn replace_albedo(
-        &mut self,
-        id: &SurfaceId,
-        rgba: std::sync::Arc<image::RgbaImage>,
-        old: Option<&AlbedoLease>,
-    ) -> Result<AlbedoLease> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let i = self
-            .surface_index(id)
-            .context("material no longer loaded")?;
-        ensure!(
-            old.is_none_or(|lease| &lease.id == id),
-            "wrong material lease"
-        );
-        ensure!(rgba.width() > 0 && rgba.height() > 0, "empty albedo");
-        let original = old.map_or(self.sc.tables.materials[i].tex0[0], |l| l.original);
-        let key = format!("live-albedo:{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        let entry = self
-            .g
-            .place_texture(&super::scene::Texture::of(&key, true, true, rgba))?;
-        self.apply_pages(entry.info, entry.view);
-        self.sc.tables.materials[i].tex0[0] = entry.slot;
-        self.upload_materials();
-        if let Some(lease) = old {
-            self.free_albedo_slot(lease.slot);
-        }
-        self.reset_history();
-        Ok(AlbedoLease {
+    pub fn surface_state(&self, id: &SurfaceId) -> Result<SurfaceState> {
+        let i = self.surface_index(id).context("missing material")?;
+        let m = self.sc.tables.materials[i];
+        ensure!(m.tex1[3] == 0, "custom shader material");
+        let slots = [
+            m.tex0[0],
+            m.tex0[1],
+            m.tex0[2],
+            m.tex0[3],
+            m.tex1[0],
+            m.tex1[1],
+            m.uv[2] as i32 - 1,
+            -1,
+        ];
+        let source = Coating {
+            params: m.params,
+            base: m.base_color,
+            emissive: [m.emissive[0], m.emissive[1], m.emissive[2]],
+            layer: m.layer,
+            uv: [m.uv[0], m.uv[1], m.uv2[0], m.uv2[1]],
+            rotation: 0.,
+            cutoff: m.uv2[3],
+            thin: m.tex1[2] & scene::MAT_THIN_WALLED != 0,
+            double: m.tex1[2] & scene::MAT_DOUBLE_SIDED != 0,
+            ao: 1.,
+            planar: false,
+            maps: slots.map(|s| self.sc.source_images.get(s as usize).cloned()),
+        };
+        Ok(SurfaceState {
             id: id.clone(),
-            original,
-            slot: entry.slot,
+            original: m,
+            slots,
+            active: source.clone(),
+            source,
+            owned: [-1; 8],
         })
     }
-    fn free_albedo_slot(&mut self, slot: i32) {
-        if let Some(info) = self.g.free_textures(&[slot]) {
-            self.apply_pages(Some(info), None);
+    fn release_coating(&mut self, slots: &[i32]) {
+        if !slots.is_empty() {
+            if let Some(info) = self.g.free_textures(slots) {
+                self.apply_pages(Some(info), None);
+            }
         }
     }
-    pub fn enable_albedo(&mut self, lease: &AlbedoLease, on: bool) -> Result<()> {
-        let i = self
-            .surface_index(&lease.id)
-            .context("material no longer loaded")?;
-        self.sc.tables.materials[i].tex0[0] = if on { lease.slot } else { lease.original };
-        self.upload_materials();
+    pub fn set_coating(
+        &mut self,
+        world: &World,
+        state: &mut SurfaceState,
+        next: &Coating,
+    ) -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let i = self.surface_index(&state.id).context("missing material")?;
+        let mut slots = [-1; 8];
+        let mut owned = [-1; 8];
+        let mut allocated = Vec::new();
+        for (k, map) in next.maps.iter().enumerate() {
+            let Some(img) = map else { continue };
+            if state.source.maps[k]
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, img))
+            {
+                slots[k] = state.slots[k];
+                continue;
+            }
+            if state.owned[k] >= 0
+                && state.active.maps[k]
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, img))
+            {
+                slots[k] = state.owned[k];
+                owned[k] = slots[k];
+                continue;
+            }
+            let key = format!("live-map:{}", NEXT.fetch_add(1, Ordering::Relaxed));
+            let entry = match self.g.place_texture(&scene::Texture::of(
+                &key,
+                matches!(k, 0 | 4),
+                true,
+                img.clone(),
+            )) {
+                Ok(e) => e,
+                Err(e) => {
+                    self.release_coating(&allocated);
+                    return Err(e.into());
+                }
+            };
+            self.apply_pages(entry.info, entry.view);
+            slots[k] = entry.slot;
+            owned[k] = entry.slot;
+            allocated.push(entry.slot);
+        }
+        let mut m = state.original;
+        let old = self.sc.tables.materials[i];
+        m.tex0.copy_from_slice(&slots[..4]);
+        m.tex1[..2].copy_from_slice(&slots[4..6]);
+        m.uv[2] = (slots[6] + 1) as f32;
+        m.mt[7] = slots[7];
+        m.base_color = next.base;
+        m.params = next.params;
+        m.layer = next.layer;
+        m.emissive[..3].copy_from_slice(&next.emissive);
+        m.uv[..2].copy_from_slice(&next.uv[..2]);
+        m.uv2 = [next.uv[2], next.uv[3], next.rotation, next.cutoff];
+        m.mp[7] = [next.ao, if next.planar { 1. } else { 0. }, 0., 1.];
+        for (bit, on) in [
+            (scene::MAT_THIN_WALLED, next.thin),
+            (scene::MAT_DOUBLE_SIDED, next.double),
+        ] {
+            if on {
+                m.tex1[2] |= bit
+            } else {
+                m.tex1[2] &= !bit
+            }
+        }
+        let reclass = (old.layer[0] > 0.) != (m.layer[0] > 0.)
+            || (old.uv2[3] > 0.) != (m.uv2[3] > 0.)
+            || scene::material_empty(&old) != scene::material_empty(&m);
+        if !self.sc.tables.can_emit(i as u32, &m) {
+            self.release_coating(&allocated);
+            anyhow::bail!("surface cannot emit in place");
+        }
+        self.sc.tables.materials[i] = m;
+        if reclass {
+            self.sc.tables.reclassed.push(i as u32);
+            let mut top = gpu::TopBuild::default();
+            let result = self.remake_classes(world, &mut top);
+            self.sc.tables.reclassed.clear();
+            if result.is_err() || !self.build_top(top) {
+                self.sc.tables.materials[i] = old;
+                self.release_coating(&allocated);
+                anyhow::bail!("material instance reclassification failed");
+            }
+        }
+        if old.uv2 != m.uv2
+            || old.uv != m.uv
+            || old.tex0[0] != m.tex0[0]
+            || m.base_color[3] != old.base_color[3]
+        {
+            self.upload_materials();
+        } else {
+            let bytes = bytemuck::bytes_of(&m);
+            self.sc.up.heap.write(
+                &self.g.queue,
+                Table::Materials,
+                (i * bytes.len()) as u64,
+                bytes,
+            );
+        }
+        if old.emissive != m.emissive || old.tex1[0] != m.tex1[0] {
+            let new = self.add_material_emitters();
+            self.slot_used |= !new.is_empty();
+            if self.slot_used {
+                self.write_emitters(&new);
+            }
+            self.weights_dirty = true;
+        }
+        if reclass || (old.layer[2] > 0.) != (m.layer[2] > 0.) || old.tex1[2] != m.tex1[2] {
+            self.sc.up.kernel.features = self.kernel_features();
+        }
+        let gone: Vec<_> = state
+            .owned
+            .iter()
+            .copied()
+            .filter(|&v| v >= 0 && !owned.contains(&v))
+            .collect();
+        self.release_coating(&gone);
+        state.active = next.clone();
+        state.owned = owned;
         self.reset_history();
         Ok(())
     }
-    pub fn restore_albedo(&mut self, lease: &AlbedoLease) -> Result<()> {
-        self.enable_albedo(lease, false)?;
-        self.free_albedo_slot(lease.slot);
-        Ok(())
-    }
-
     fn surface_index(&self, id: &SurfaceId) -> Option<usize> {
         let retained = &self.sc.tables.retained;
         match id {

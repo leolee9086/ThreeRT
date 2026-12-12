@@ -314,7 +314,7 @@ impl Tables {
         true
     }
 
-    fn can_emit(&mut self, mi: u32, m: &GpuMaterial) -> bool {
+    pub(crate) fn can_emit(&mut self, mi: u32, m: &GpuMaterial) -> bool {
         let lum = 0.2126 * m.emissive[0] + 0.7152 * m.emissive[1] + 0.0722 * m.emissive[2];
         if lum <= 0.0 || self.emissive.contains(&mi) {
             return true;
