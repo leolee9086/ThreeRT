@@ -106,7 +106,7 @@ pub struct Gpu {
     pub approx: u32,
     approx_default: u32,
     /// Compiled pipelines kept between runs (`GpuOptions::pipeline_cache`), where the backend has such a cache.
-    pipeline_cache: Option<crate::pipeline_cache::PipelineCache>,
+    pipeline_cache: Option<std::sync::Arc<crate::pipeline_cache::PipelineCache>>,
     /// Kernel source (hardware or software traversal spliced in); scenes with material functions get their own module.
     source: std::sync::Arc<String>,
     /// The kernel as written: a scene without features that change the source or functions of its own.
@@ -1005,7 +1005,7 @@ impl Gpu {
         #[cfg(not(dlss))]
         let (device, queue) = adapter.request_device(&device_desc).await?;
         ready(&instance, &adapter, &device, &queue, hwrt);
-        let pipeline_cache = cache_feature.and_then(|_| crate::pipeline_cache::PipelineCache::open(&device, options.pipeline_cache.as_ref()?, &adapter_info));
+        let pipeline_cache = cache_feature.and_then(|_| crate::pipeline_cache::PipelineCache::open(&device, options.pipeline_cache.as_ref()?, &adapter_info)).map(std::sync::Arc::new);
         let whole_tables = !merged && !options.table_views_on(merged, cfg!(target_os = "android"));
         let switches = options.kernel;
         let approx = options.approx.unwrap_or(A_LIVE) & A_LIVE;
@@ -1070,6 +1070,11 @@ impl Gpu {
     /// Whether this device's kernel buffers have the loop guard's count (`guard_room`; always in the merged layout).
     pub fn guard_room(&self) -> bool {
         guard_room(self.hwrt)
+    }
+
+    /// 对一次建场、预热或多管线编译合并持久化，不改变编译和提交顺序。
+    pub fn pipeline_batch(&self) -> Option<crate::pipeline_cache::CacheBatch> {
+        self.pipeline_cache.as_ref().map(|cache| cache.batch())
     }
 
     /// The pipeline cache for the descriptor of a pipeline about to be made (None: nothing is kept between runs).
@@ -1159,16 +1164,19 @@ impl Gpu {
             return;
         }
         let (maker, k, passes, warming) = (self.maker(), k.clone(), passes.to_vec(), self.warming.clone());
+        let cache = self.pipeline_cache.clone();
         let work = move || {
+            let _batch = cache.as_ref().map(|c| c.batch());
+            let compiled = cache.as_ref().map(|c| c.for_pipeline());
             // (The module first: every pipeline is made of it.)
             let _ = maker.module(&k);
             std::thread::scope(|s| {
-                s.spawn(|| maker.pipeline(&k, true, None));
+                s.spawn(|| maker.pipeline(&k, true, compiled));
                 for entry in &passes {
-                    s.spawn(|| maker.pass(&k, entry, None));
+                    s.spawn(|| maker.pass(&k, entry, compiled));
                 }
                 if translucent {
-                    s.spawn(|| maker.translucent(&k, true, None));
+                    s.spawn(|| maker.translucent(&k, true, compiled));
                 }
             });
             warming.lock().unwrap().remove(&(k.features, k.hash, k.approx));

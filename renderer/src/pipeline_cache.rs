@@ -104,11 +104,30 @@ pub struct PipelineCache {
     path: PathBuf,
     /// A pipeline was made with the cache since the last save.
     dirty: AtomicBool,
+    // 嵌套批次只在最外层结束后提取一次完整驱动数据。
+    batches: std::sync::atomic::AtomicUsize,
     /// The SHA-256 of the data last read or written: a save of the same data writes nothing.
     saved: std::sync::Mutex<[u8; 32]>,
 }
 
+/// 只持有缓存，不借用整个 GPU：建场过程中 GPU 可以移入 LiveCore。
+#[must_use]
+pub struct CacheBatch(std::sync::Arc<PipelineCache>);
+
+impl Drop for CacheBatch {
+    fn drop(&mut self) {
+        if self.0.batches.fetch_sub(1, Ordering::AcqRel) == 1 && !std::thread::panicking() {
+            self.0.save();
+        }
+    }
+}
+
 impl PipelineCache {
+    pub fn batch(self: &std::sync::Arc<Self>) -> CacheBatch {
+        self.batches.fetch_add(1, Ordering::AcqRel);
+        CacheBatch(self.clone())
+    }
+
     /// The feature the device must be made with for `open`, if the adapter has a cache to keep in `dir`.
     pub fn feature(adapter: &wgpu::Adapter, info: &wgpu::AdapterInfo) -> Option<wgpu::Features> {
         (adapter.features().contains(wgpu::Features::PIPELINE_CACHE) && file_name(info).is_some()).then_some(wgpu::Features::PIPELINE_CACHE)
@@ -127,24 +146,28 @@ impl PipelineCache {
         // Safety: `data` is what `get_data` returned for an adapter of this key (the file's name), whole (`unseal`);
         // wgpu checks its own header against this adapter and driver, and with `fallback` starts empty otherwise.
         let cache = unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("threert"), data, fallback: true }) };
-        Some(PipelineCache { cache, path, dirty: AtomicBool::new(false), saved: std::sync::Mutex::new(saved) })
+        Some(PipelineCache { cache, path, batches: Default::default(), dirty: AtomicBool::new(false), saved: std::sync::Mutex::new(saved) })
     }
 
     /// The cache, for the descriptor of a pipeline about to be made (the next `save` writes it).
     pub fn for_pipeline(&self) -> &wgpu::PipelineCache {
-        self.dirty.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Release);
         &self.cache
     }
 
     /// The cache to its file, if a pipeline was made since the last save and the data changed (a pipeline the cache
     /// already had changes nothing). A failure to write is not an error: the next run compiles again.
     pub fn save(&self) {
-        if !self.dirty.swap(false, Ordering::Relaxed) {
+        if self.batches.load(Ordering::Acquire) != 0 || !self.dirty.load(Ordering::Acquire) {
+            return;
+        }
+        // 并发保存按快照取得顺序发布，避免较旧的快照最后覆盖新版本。
+        let mut saved = self.saved.lock().unwrap();
+        if !self.dirty.swap(false, Ordering::AcqRel) {
             return;
         }
         let Some(data) = self.cache.get_data() else { return };
         let hash: [u8; 32] = Sha256::digest(&data).into();
-        let mut saved = self.saved.lock().unwrap();
         if *saved != hash && write_whole(&self.path, &seal_digest(&data, &hash)).is_ok() {
             if std::env::var_os("THREERT_CACHE_LOG").is_some() {
                 eprintln!("pipeline_cache_written_bytes={}", data.len());
