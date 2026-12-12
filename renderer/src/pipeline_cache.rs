@@ -29,10 +29,14 @@ const STALE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The file's bytes for a cache's data.
 pub fn seal(data: &[u8]) -> Vec<u8> {
+    seal_digest(data, &Sha256::digest(data).into())
+}
+
+fn seal_digest(data: &[u8], digest: &[u8; 32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + data.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-    out.extend_from_slice(&Sha256::digest(data));
+    out.extend_from_slice(digest);
     out.extend_from_slice(data);
     out
 }
@@ -79,12 +83,19 @@ fn sweep(path: &Path) {
 }
 
 /// The sealed data of the file at `path`, if there is one to use.
-fn load(path: &Path) -> Option<Vec<u8>> {
+// 校验一次，保留完整文件作为后端输入的所有者，避免再拷贝和哈希整份缓存。
+fn verified_file(path: &Path) -> Option<Vec<u8>> {
     if std::fs::metadata(path).ok()?.len() > MAX_BYTES {
         return None;
     }
     let file = std::fs::read(path).ok()?;
-    unseal(&file).map(|d| d.to_vec())
+    unseal(&file)?;
+    Some(file)
+}
+
+#[cfg(test)]
+fn load(path: &Path) -> Option<Vec<u8>> {
+    verified_file(path).map(|file| file[HEADER..].to_vec())
 }
 
 /// A device's pipeline cache and its file.
@@ -107,11 +118,15 @@ impl PipelineCache {
     pub fn open(device: &wgpu::Device, dir: &Path, info: &wgpu::AdapterInfo) -> Option<PipelineCache> {
         let path = dir.join(file_name(info)?);
         sweep(&path);
-        let data = load(&path);
+        let file = verified_file(&path);
+        let data = file.as_ref().map(|bytes| &bytes[HEADER..]);
+        let saved = file.as_ref().map_or([0; 32], |bytes| bytes[16..HEADER].try_into().unwrap());
+        if std::env::var_os("THREERT_CACHE_LOG").is_some() {
+            eprintln!("pipeline_cache_verified_bytes={}", data.map_or(0, <[u8]>::len));
+        }
         // Safety: `data` is what `get_data` returned for an adapter of this key (the file's name), whole (`unseal`);
         // wgpu checks its own header against this adapter and driver, and with `fallback` starts empty otherwise.
-        let cache = unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("threert"), data: data.as_deref(), fallback: true }) };
-        let saved = data.map_or([0; 32], |d| Sha256::digest(&d).into());
+        let cache = unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("threert"), data, fallback: true }) };
         Some(PipelineCache { cache, path, dirty: AtomicBool::new(false), saved: std::sync::Mutex::new(saved) })
     }
 
@@ -130,7 +145,10 @@ impl PipelineCache {
         let Some(data) = self.cache.get_data() else { return };
         let hash: [u8; 32] = Sha256::digest(&data).into();
         let mut saved = self.saved.lock().unwrap();
-        if *saved != hash && write_whole(&self.path, &seal(&data)).is_ok() {
+        if *saved != hash && write_whole(&self.path, &seal_digest(&data, &hash)).is_ok() {
+            if std::env::var_os("THREERT_CACHE_LOG").is_some() {
+                eprintln!("pipeline_cache_written_bytes={}", data.len());
+            }
             *saved = hash;
         }
     }
