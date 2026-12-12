@@ -541,6 +541,11 @@ fn sky_mis(d: vec3<f32>, pdf: f32) -> vec3<f32> {
     return c;
 }
 
+// Only a primary miss (or seeing the backdrop through glass) applies the display gain.
+fn camera_sky(d: vec3<f32>) -> vec3<f32> {
+    return sky_mis(d, 0.0) * select(1.0, -P.background.w, P.background.w < 0.0);
+}
+
 // The directional lights' disks a BSDF ray (pdf `pdf`) falls in, MIS-weighted against their cones' sampling.
 fn sun_disks(d: vec3<f32>, pdf: f32) -> vec3<f32> {
     var c = vec3<f32>(0.0);

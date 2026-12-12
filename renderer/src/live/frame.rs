@@ -513,6 +513,10 @@ impl LiveCore {
         let prev_cu = self.prev_cam.uniform(self.aspect);
         for k in 0..spp.max(1) {
             let mut p = self.sc.base;
+            // A negative w carries camera-only gain. Zero and one retain the original ABI.
+            if p.background[3] == 0.0 && self.background_ev != 0.0 {
+                p.background[3] = -self.background_ev.exp2();
+            }
             p.motion[1] = reconstruction.raw_signal() as u32 as f32;
             if let Some((row, at, size, cam)) = self.light_tiles {
                 (p.ltile[0], p.ltile[1], p.ltile[2]) = (1, row, at);

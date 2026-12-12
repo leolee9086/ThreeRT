@@ -780,7 +780,7 @@ fn guides(
     var normal = vec3<f32>(0.0);
     var sun = vec3<f32>(0.0);
     if (miss) {
-        e0 += thr * sky_mis(d, 0.0);
+        e0 += thr * camera_sky(d);
     } else {
         let s = surface(o, d, hit, cone_w + cone_a * hit.t);
         first_t = way + hit.t;
@@ -1039,7 +1039,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         if (hit.tri == 0xffffffffu) {
-            var c = thr * sky_mis(d, select(0.0, last_pdf, depth > 0u && !bent));
+            var c: vec3<f32>;
+            if (depth == 0u || bent) { c = thr * camera_sky(d); }
+            else { c = thr * sky_mis(d, last_pdf); }
             if (depth > 1u && !straight) {
                 let lum = luminance(c);
                 if (lum > clamp_v) { c *= clamp_v / lum; }

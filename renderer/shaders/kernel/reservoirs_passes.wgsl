@@ -1213,7 +1213,7 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
         let h = trace(o, d, INF, TRACE_CLOSEST);
         if (h.tri == 0xffffffffu) {
             var sky = env_radiance(d);
-            if (through_glass) { sky = sky_mis(d, 0.0); }
+            if (through_glass) { sky = camera_sky(d); }
             return GuideHit(guide_color(sky), -d, 1.0, select(first, 1e4, i == 0u));
         }
         if (i == 0u) { first = h.t; }

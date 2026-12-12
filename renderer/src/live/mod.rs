@@ -259,6 +259,8 @@ pub enum Cmd {
 /// The real-time renderer: scene + screen targets + camera/history state. Records one frame at a time; the output
 /// (sRGB BGRA8 per pixel) lands in `targets.out`. Used by the headless runner, the native window viewer and the native clients.
 pub struct LiveCore {
+    // Visible environment only. Independent of radiance used by direct lighting and GI.
+    background_ev: f32,
     reconstructor: Reconstructor,
     frame_gen: FrameGenerator,
     /// The requested render resolution (`render_scale` and `dynamic_res` are what it resolves to).
@@ -685,6 +687,7 @@ impl LiveCore {
             frame_gen
         };
         let mut core = LiveCore {
+            background_ev: 0.0,
             kernel: None,
             more_features: Default::default(),
             reconstructor, frame_gen, quality: Quality::Native, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, adapted_exposure, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, prev_cam_vel: glam::Vec3::ZERO, prev_cam_ang_vel: glam::Vec3::ZERO, prev_cam_zoom_vel: 0.0, prev_cam_dt: 0.0, prev_cam_time: 0.0, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], lens: [0.0; 4], lens2: [0.0; 4], lens3: [1.0, 1.0, 1.0, 0.0], post_fx: None, post_shaders: vec![], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, gpu_fg_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), indirect_reuse: std::env::var("THREERT_INDIRECT_REUSE").map_or(true, |v| v != "0"), adaptive_cache: std::env::var("THREERT_ADAPTIVE_CACHE").map_or(true, |v| v != "0"), adaptive_guides: std::env::var("THREERT_ADAPTIVE_GUIDES").map_or(true, |v| v != "0"), adaptive_direct: std::env::var("THREERT_ADAPTIVE_DIRECT").map_or(true, |v| v != "0"), adaptive_finish: std::env::var("THREERT_ADAPTIVE_FINISH").map_or(true, |v| v != "0"), fast_bounce: std::env::var("THREERT_FAST_BOUNCE").map_or(true, |v| v != "0"), fuse_passes: std::env::var("THREERT_FUSE").map_or(true, |v| v != "0"), adaptive_indirect: std::env::var("THREERT_ADAPTIVE_INDIRECT").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, ireuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, cache_born: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, pending_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
@@ -977,6 +980,14 @@ impl LiveCore {
 
     pub fn rays(&self) -> bool {
         self.rays
+    }
+
+    /// Exposure compensation of camera misses, in stops. Does not rebake the lighting map.
+    pub fn set_background_ev(&mut self, ev: f32) {
+        if ev.is_finite() && self.background_ev != ev {
+            self.background_ev = ev.clamp(-24.0, 24.0);
+            self.reset_history();
+        }
     }
 
     pub fn set_camera(&mut self, mut c: Camera) {
