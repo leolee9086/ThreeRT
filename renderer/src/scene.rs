@@ -1184,22 +1184,13 @@ fn cached_gltf(key: &str, load: impl FnOnce() -> Result<skin::Model>) -> Result<
     Ok(g)
 }
 
+mod image_cache;
+
 fn cached_image(key: &str, load: impl FnOnce() -> Result<image::RgbaImage>) -> Result<Arc<image::RgbaImage>> {
-    static CACHE: std::sync::Mutex<Option<HashMap<String, Arc<image::RgbaImage>>>> = std::sync::Mutex::new(None);
-    let key = key.to_string();
-    if let Some(i) = CACHE.lock().unwrap().as_ref().and_then(|c| c.get(&key)) {
-        return Ok(i.clone());
-    }
-    let img = Arc::new(load()?);
-    let mut c = CACHE.lock().unwrap();
-    let c = c.get_or_insert_with(HashMap::new);
-    // Byte budget, not a count: a street scene references ~100 maps and structural edits rebuild the scene.
-    let bytes: usize = c.values().map(|i| i.as_raw().len()).sum();
-    if bytes + img.as_raw().len() > 1536 << 20 {
-        c.clear();
-    }
-    c.insert(key, img.clone());
-    Ok(img)
+    static CACHE: std::sync::OnceLock<image_cache::Cache<image::RgbaImage>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| image_cache::Cache::new(1536 << 20))
+        .load(key, || load().map_err(|e| format!("{e:#}")), |img| img.as_raw().len())
+        .map_err(anyhow::Error::msg)
 }
 
 /// Cache identity of generated texture bytes: their content. An address is not an identity: once a scene is dropped
@@ -1223,7 +1214,7 @@ pub fn texture_image(t: &world::Texture, assets: &Path) -> Result<(String, Arc<i
         }
         world::TextureSource::Encoded(bytes) => {
             let key = bytes_key("encoded", bytes);
-            Ok((key.clone(), cached_image(&key, || Ok(image::load_from_memory(bytes).context("generated texture")?.to_rgba8()))?))
+            Ok((key.clone(), cached_image(&key, || Ok(image::load_from_memory(bytes).context("generated texture")?.into_rgba8()))?))
         }
         world::TextureSource::Pixels { width, height, rgba } => {
             let key = bytes_key(&format!("pixels{width}x{height}"), rgba);
@@ -1237,7 +1228,7 @@ pub fn texture_image(t: &world::Texture, assets: &Path) -> Result<(String, Arc<i
         }
         world::TextureSource::HdrPixels { width, height, flip_y, rgba } => {
             let raw_bytes: &[u8] = bytemuck::cast_slice(rgba.as_slice());
-            let key = bytes_key(&format!("hdr{width}x{height}f{flip_y}"), raw_bytes);
+            let key = bytes_key(&format!("hdr{width}x{height}f{flip_y}s{}", t.srgb), raw_bytes);
             Ok((
                 key.clone(),
                 cached_image(&key, || {
