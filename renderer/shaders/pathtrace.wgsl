@@ -1136,7 +1136,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
             let train_seq = select(pcg(P.size.z), ((P.size.z >> 4u) + (P.size.z & 15u)) * 3u, cache_adaptive());
-            let train = P.cache.z >= 0.0 && (((gid.x >> 3u) + 3u * (gid.y >> 2u) + train_seq) & CACHE_TRAIN_MASK) == 0u;
+            let train_pixel = gid.xy + P.film_window.xy;
+            let train = P.cache.z >= 0.0 && (((train_pixel.x >> 3u) + 3u * (train_pixel.y >> 2u) + train_seq) & CACHE_TRAIN_MASK) == 0u;
             @if(merged) { radiance += cache_end(s, d, vec2<f32>(width, cone_a), thr, depth, train, hit_light, straight, e_pre, have_e); }
             @if(!merged) {
                 // Here only what a warm voxel holds; a pixel with more to trace is left for `finish`.
@@ -1345,7 +1346,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let thr_m = max(thr.x, max(thr.y, thr.z));
             if (thr_m < 0.10) {
                 let train_seq0 = select(pcg(P.size.z), ((P.size.z >> 4u) + (P.size.z & 15u)) * 3u, cache_adaptive());
-                let on_train = cache_on() && (((gid.x >> 3u) + 3u * (gid.y >> 2u) + train_seq0) & CACHE_TRAIN_MASK) == 0u;
+                let train_pixel = gid.xy + P.film_window.xy;
+                let on_train = cache_on() && P.cache.z >= 0.0 && (((train_pixel.x >> 3u) + 3u * (train_pixel.y >> 2u) + train_seq0) & CACHE_TRAIN_MASK) == 0u;
                 if (!on_train) {
                     let q_b = max(thr_m * 10.0, 0.25);
                     if (rng1(rng_sub(rng_dim(D_RR), 0x31u)) > q_b) {

@@ -775,7 +775,10 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     // M limits confidence, not lifetime. Stagger independent proposals across pixels
     // to break recursive temporal chains without a simultaneous history reset.
     let frame_index = P.size.z >> 4u;
-    let phase = (pix ^ (pix >> 7u) ^ (pix >> 13u)) + frame_index;
+    // 生产像素的时间序列不能随工作块的局部行跨度变化。
+    let global_xy = gid.xy + P.film_window.xy;
+    let logical_pix = select(pix, global_xy.y * P.film_window.z + global_xy.x, P.film_window.w > 0u);
+    let phase = (logical_pix ^ (logical_pix >> 7u) ^ (logical_pix >> 13u)) + frame_index;
     let refresh = (phase & 15u) == 0u;
     if (!refresh && (P.ltile2.w & 64u) != 0u && P.ltile2.x > 0u && P.ltile2.y > 0u) {
         var mv = vec3<f32>(0.0);
