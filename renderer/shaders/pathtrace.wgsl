@@ -1136,7 +1136,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
             let train_seq = select(pcg(P.size.z), ((P.size.z >> 4u) + (P.size.z & 15u)) * 3u, cache_adaptive());
-            let train = (((gid.x >> 3u) + 3u * (gid.y >> 2u) + train_seq) & CACHE_TRAIN_MASK) == 0u;
+            let train = P.cache.z >= 0.0 && (((gid.x >> 3u) + 3u * (gid.y >> 2u) + train_seq) & CACHE_TRAIN_MASK) == 0u;
             @if(merged) { radiance += cache_end(s, d, vec2<f32>(width, cone_a), thr, depth, train, hit_light, straight, e_pre, have_e); }
             @if(!merged) {
                 // Here only what a warm voxel holds; a pixel with more to trace is left for `finish`.

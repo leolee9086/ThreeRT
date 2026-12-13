@@ -622,7 +622,8 @@ impl LiveCore {
                 } else {
                     (1.0, CACHE_SAMPLES, if lit { CACHE_FRAMES_LIT } else { CACHE_FRAMES })
                 };
-                p.cache = [mode, samples, frames, 0.0];
+                // 负历史上限表示只读快照；仍保留自适应查询及间接光复用。
+                p.cache = [mode, samples, if self.film_cache_read_only { -frames } else { frames }, 0.0];
             }
             p.cache[3] = decoupled as u32 as f32;
             p.time[0] = shader_time(self.time);
@@ -634,7 +635,7 @@ impl LiveCore {
                 p.cam_fwd[3] = p.film_window[2] as f32 / p.film_window[3] as f32;
                 p.lt_cam[1][3] = p.cam_fwd[3];
             }
-            p.size = [iw, ih, sample_frame.wrapping_mul(16).wrapping_add(k), crate::rng_seed()];
+            p.size = [iw, ih, sample_frame.wrapping_mul(16).wrapping_add(k), crate::rng_seed() ^ if self.film_pilot { 0x9e3779b9 } else { 0 }];
             p.counts2[2] = if ih < h { h } else { 0 };
             p.misc[1] = if self.view.exposure_settings.ae2[3] > 0.5 { self.adapted_exposure } else { self.view.exposure };
             p.misc[3] = k as f32;
@@ -971,7 +972,7 @@ impl LiveCore {
         if let Some((_, _, count)) = &tl {
             e.clear_buffer(count, 0, None);
         }
-        if let Some(c) = &self.cache {
+        if let Some(c) = self.cache.as_ref().filter(|_| !self.film_cache_read_only) {
             let n = self.passes.pipes.len() as u32 + 1;
             let tw = self.profile.as_ref().map(|p| wgpu::ComputePassTimestampWrites { query_set: &p.queries, beginning_of_pass_write_index: Some(n * 2), end_of_pass_write_index: Some(n * 2 + 1) });
             let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cache resolve"), timestamp_writes: tw });

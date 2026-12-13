@@ -92,7 +92,7 @@ fn cache_find(k: vec2<u32>, insert: bool) -> u32 {
         if (c == k.y) { return s; }
         if (c == 0u && free == 0xffffffffu) { free = s; }
     }
-    if (!insert || free == 0xffffffffu) { return 0xffffffffu; }
+    if (!insert || P.cache.z < 0.0 || free == 0xffffffffu) { return 0xffffffffu; }
     if (cache_key_claim(free, k.y)) { return free; }
     return 0xffffffffu;
 }
@@ -375,6 +375,7 @@ fn cache_fixed(e: vec3<f32>, rd: u32) -> vec3<u32> {
 }
 
 fn cache_add_prox(i: u32, total: vec3<f32>, indirect: vec3<f32>, prox: f32) {
+    if (P.cache.z < 0.0) { return; }
     var rem_i = select(i, 0xffffffffu, i == 0xffffffffu || non_finite(total) || non_finite(indirect));
     @if(subgroups) {
         if (subgroupAll(rem_i == 0xffffffffu)) { return; }
