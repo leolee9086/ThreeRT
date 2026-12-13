@@ -26,7 +26,8 @@ fn in_hmedia(p: vec3<f32>) -> bool {
 // dielectric windows (`GLASS_CHAIN_MAX` interfaces) without homogeneous water media behind them, so primary G-Buffer
 // depth and 3D motion track the interior surface seen through the window.
 fn glass_chain_possible(m: Material) -> bool {
-    return has(F_GLASS) && approx(A_PATH_REG) && m.layer.x >= 0.8
+    // 完整介质路径不预折叠反射，后续命中仍走正常的直接和间接光计算。
+    return (P.procs.x & 16u) == 0u && has(F_GLASS) && approx(A_PATH_REG) && m.layer.x >= 0.8
         && (m.params.y < GLASS_DELTA || (has(F_TEX) && m.tex0.z >= 0))
         && (m.params.x <= 0.01 || (has(F_TEX) && m.tex0.w >= 0))
         && m.layer.z <= 0.01 && m.tex1.w == 0 && m.tex0.y < 0 && m.tex1.x < 0

@@ -644,7 +644,8 @@ impl LiveCore {
             p.procs[0] = ((multi_lreuse && self.adaptive_direct) as u32)
                 | (((self.cache.is_some() && self.adaptive_finish) as u32) << 1)
                 | (((self.rays && self.fast_bounce) as u32) << 2)
-                | (((multi_ireuse && self.adaptive_indirect) as u32) << 3);
+                | (((multi_ireuse && self.adaptive_indirect) as u32) << 3)
+                | ((self.sample_interfaces as u32) << 4);
             let use_adaptive_guides = decoupled && k == 0 && self.adaptive_guides && self.rays && ih < h;
             if use_adaptive_guides {
                 let gjx = ((guide_jitter.0.clamp(0.0, 1.0) * 4095.0).round() as u32) & 0xfff;
