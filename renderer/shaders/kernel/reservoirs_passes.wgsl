@@ -943,7 +943,9 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                                         r_l2 = pl2;
                                         r_ph = ph_c;
                                         let same_x1 = dot(pp - x1, pp - x1) < 1e-4;
-                                        let px_fp = 2.0 * dist1 * P.cam_pos.w / f32(max(h, 1u));
+                                        // 相机视锥覆盖的是整个画幅。瓦片尺寸不能决定是否跳过重连可见性复检。
+                                        let film_h = select(h, P.film_window.w, P.film_window.w > 0u);
+                                        let px_fp = 2.0 * dist1 * P.cam_pos.w / f32(max(film_h, 1u));
                                         let shift2 = dot(pp - x1, pp - x1);
                                         let coh_static = shift2 < 1.25 * px_fp * px_fp
                                             && dot(pn, n1) > 0.98
