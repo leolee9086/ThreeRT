@@ -721,6 +721,14 @@ fn alpha_pass(ti: u32, inst: u32, part: u32, u: f32, v: f32, t: f32) -> bool {
         b.opacity = alpha;
         alpha = alpha_material_function(m.tex1.w - 1, i, m, b).opacity;
     }
+    if (has(F_COVERAGE) && m.uv2.w < 0.0) {
+        // Bernoulli 覆盖：命中时着色，否则沿原射线继续；不重复乘 alpha。
+        // 同一采样在同一图元位置保持一致，换层、实例、帧独立。不要使用局部块坐标。
+        let layer = pcg(ti ^ pcg(inst) ^ pcg(part + 0x59c3af27u));
+        let point = pcg(bitcast<u32>(u) ^ pcg(bitcast<u32>(v)));
+        let bits = pcg(layer ^ point ^ pcg(P.size.z ^ P.size.w));
+        return f32(bits >> 8u) * (1.0 / 16777216.0) < clamp(alpha, 0.0, 1.0);
+    }
     return alpha >= m.uv2.w;
 }
 

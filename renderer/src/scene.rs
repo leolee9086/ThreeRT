@@ -1368,7 +1368,9 @@ pub fn build_material(id: u32, m: &desc::Material, textures: &HashMap<u32, world
         tex0: [slot(&m.map, true)?, slot(&m.normal_map, false)?, slot(&m.roughness_map, false)?, slot(&m.metalness_map, false)?],
         tex1: [slot(&m.emissive_map, true)?, slot(&m.ao_map, false)?, flags, 0],
         uv: [repeat[0], repeat[1], slot(&m.transmission_map, false)? as f32 + 1.0, if m.vertex_colors { 1.0 } else { 0.0 }],
-        uv2: [offset[0], offset[1], 0.0, m.alpha_test.unwrap_or(0.0)],
+        // 负值表示连续 alpha 覆盖率，不把导入的不透明度擅自解释成介质透射。
+        // 正阈值仍走二值裁切；显式介质保持原来的 BSDF。
+        uv2: [offset[0], offset[1], 0.0, if m.transparent && m.alpha_test.unwrap_or(0.0) <= 0.0 && m.transmission.unwrap_or(0.0) <= 0.0 { -1.0 } else { m.alpha_test.unwrap_or(0.0) }],
         layer: [m.transmission.unwrap_or(0.0).clamp(0.0, 1.0), m.ior.unwrap_or(1.5).max(1.0), m.clearcoat.unwrap_or(0.0).clamp(0.0, 1.0), m.clearcoat_roughness.unwrap_or(0.0).clamp(0.0, 1.0)],
         mp: [[0.0; 4]; 8],
         mt: [-1; 8],
@@ -2606,7 +2608,7 @@ pub fn mesh_class(g: &GpuMaterial) -> u32 {
     if g.layer[0] > 0.0 {
         2
     } else {
-        u32::from(g.uv2[3] > 0.0)
+        u32::from(g.uv2[3] != 0.0)
     }
 }
 

@@ -652,6 +652,7 @@ pub const A_LIVE: u32 = 127;
 
 // Kernel features (`override FEAT` in pathtrace.wgsl).
 pub const F_MASKED: u32 = 1;
+pub const F_COVERAGE: u32 = 1 << 23;
 /// A particle system's mesh among the instances (`scene::INST_PARTICLES`): a hit on one has its particle's object.
 pub const F_PART: u32 = 1024;
 pub const F_FOG: u32 = 64;
@@ -791,6 +792,7 @@ pub fn mirror_possible(m: &crate::scene::GpuMaterial) -> bool {
 /// scene's structure (`instances`: `instance_features`).
 pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures: bool, functions: bool, instances: u32) -> u32 {
     let mut f = instances | environment;
+    if ms.iter().any(|m| m.uv2[3] < 0.0) { f |= F_COVERAGE; }
     if textures {
         f |= F_TEX;
     }

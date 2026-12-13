@@ -171,7 +171,7 @@ impl Tables {
             // one, gets a function or loses it): the instances with a row of it say so again, in place
             // (`Dirty::reclassed`). A particle system's cannot.
             let old = &self.materials[mi as usize];
-            let cutout = (gm.uv2[3] > 0.0) != (old.uv2[3] > 0.0);
+            let cutout = (gm.uv2[3] != 0.0) != (old.uv2[3] != 0.0);
             let other = (gm.tex1[3] != 0) != (old.tex1[3] != 0) || (gm.layer[0] > 0.0) != (old.layer[0] > 0.0);
             let empty = scene::material_empty(&gm) != scene::material_empty(old);
             if (cutout || other) && self.moving_mats.contains(&mi) {

@@ -214,7 +214,7 @@ pub fn map(uv: [Vec2; 3], alpha: &Alpha, level: u32) -> (Kept, Vec<u32>) {
 /// What of a material a map is made from: its base texture, how the texture coordinates are placed in it, its
 /// opacity and its cutoff. `None`: no map can be made (a material function may change the opacity).
 pub fn map_key(m: &GpuMaterial) -> Option<[u32; 7]> {
-    (m.tex1[3] <= 0).then(|| [m.tex0[0] as u32, m.uv[0].to_bits(), m.uv[1].to_bits(), m.uv2[0].to_bits(), m.uv2[1].to_bits(), m.base_color[3].to_bits(), m.uv2[3].to_bits()])
+    (m.tex1[3] <= 0 && m.uv2[3] >= 0.0).then(|| [m.tex0[0] as u32, m.uv[0].to_bits(), m.uv[1].to_bits(), m.uv2[0].to_bits(), m.uv2[1].to_bits(), m.base_color[3].to_bits(), m.uv2[3].to_bits()])
 }
 
 /// The scene's cutout maps: the stream, and what each run was made from (`map_key`: a material edited since is no
