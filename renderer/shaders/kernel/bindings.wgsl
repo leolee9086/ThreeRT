@@ -40,6 +40,18 @@ const TRI_MASKED: u32 = 2u;
 const TEX_MAX_LEVEL: f32 = 4.0;
 const LOD_BIAS: f32 = 0.5;
 
+// 只在相机投影时使用逻辑画幅，储备池、邻域和工作缓冲仍由块内像素索引。
+fn film_ndc(local: vec2<f32>, jitter: vec2<f32>, size: vec2<u32>) -> vec2<f32> {
+    let pixel = local + vec2<f32>(P.film_window.xy);
+    let extent = vec2<f32>(select(size, P.film_window.zw, P.film_window.w > 0u));
+    return ((pixel + jitter) / extent * 2.0 - 1.0) * vec2<f32>(1.0, -1.0);
+}
+fn film_history_uv(ndc: vec2<f32>) -> vec2<f32> {
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (P.film_window.w == 0u) { return uv; }
+    return (uv * vec2<f32>(P.film_window.zw) - vec2<f32>(P.film_window.xy)) / vec2<f32>(P.ltile2.xy);
+}
+
 // Pixel footprint for texture LOD: the output resolution when tracing below it (upsampled like UE TSR's mip bias).
 fn lod_height() -> f32 {
     if (P.film_window.w > 0u) { return f32(P.film_window.w); }

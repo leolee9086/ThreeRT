@@ -1002,6 +1002,7 @@ impl LiveCore {
         anyhow::ensure!(self.path_film && origin[0]<full[0] && origin[1]<full[1], "invalid film window");
         self.sc.base.film_window=[origin[0],origin[1],full[0],full[1]];
         self.film_epoch=self.frame;
+        self.light_tiles=None;
         self.reset_history();
         Ok(())
     }

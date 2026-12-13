@@ -630,7 +630,10 @@ impl LiveCore {
             p.cam_fwd = [cam.fwd.x, cam.fwd.y, cam.fwd.z, self.aspect];
             p.cam_right = [cam.right.x, cam.right.y, cam.right.z, 0.0];
             p.cam_up = [cam.up.x, cam.up.y, cam.up.z, 1.0];
-            if p.film_window[3]>0 {p.cam_fwd[3]=p.film_window[2] as f32/p.film_window[3] as f32;}
+            if p.film_window[3] > 0 {
+                p.cam_fwd[3] = p.film_window[2] as f32 / p.film_window[3] as f32;
+                p.lt_cam[1][3] = p.cam_fwd[3];
+            }
             p.size = [iw, ih, sample_frame.wrapping_mul(16).wrapping_add(k), crate::rng_seed()];
             p.counts2[2] = if ih < h { h } else { 0 };
             p.misc[1] = if self.view.exposure_settings.ae2[3] > 0.5 { self.adapted_exposure } else { self.view.exposure };

@@ -144,7 +144,7 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 dot(d_cam, P.lt_cam[2].xyz) / (z_cam * P.lt_cam[0].w * P.lt_cam[1].w),
                 dot(d_cam, P.lt_cam[3].xyz) / (z_cam * P.lt_cam[0].w)
             );
-            let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            let uv = film_history_uv(ndc);
             if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
                 let fcoord = uv * vec2<f32>(P.ltile2.xy) - 0.5;
                 let base_c = vec2<i32>(floor(fcoord));
@@ -167,7 +167,7 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (dot(cand_n, s.n) < 0.92) { continue; }
                     let prm = pair_unpack(pv2.z, 12u);
                     if (abs(prm.x - s.roughness) > 0.12) { continue; }
-                    let pndc = vec2<f32>((f32(tc.x) + 0.5) / f32(P.ltile2.x) * 2.0 - 1.0, 1.0 - (f32(tc.y) + 0.5) / f32(P.ltile2.y) * 2.0);
+                    let pndc = film_ndc(vec2<f32>(tc), vec2<f32>(0.5), P.ltile2.xy);
                     let pdir = normalize(P.lt_cam[1].xyz + P.lt_cam[2].xyz * (pndc.x * P.lt_cam[0].w * P.lt_cam[1].w) + P.lt_cam[3].xyz * (pndc.y * P.lt_cam[0].w));
                     let cand_p = P.lt_cam[0].xyz + pdir * pv2.x;
                     if (abs(dot(s.n, cand_p - p_prev)) > 0.04 * ref_dist + 0.02 || abs(pv2.x - ref_dist) > 0.08 * ref_dist + 0.04) { continue; }
@@ -374,7 +374,7 @@ fn load_spatial_nb(gid_xy: vec2<u32>, j: u32, rot: f32, radius: f32, nb_cap: f32
     if (dot(nn, s.n) < 0.90) { return z; }
     let nrm = pair_unpack(nv2.z, 12u);
     if (abs(nrm.x - s.roughness) > 0.15) { return z; }
-    let nndc = vec2<f32>((f32(tc.x) + P.jitter.x) / f32(w) * 2.0 - 1.0, 1.0 - (f32(tc.y) + P.jitter.y) / f32(h) * 2.0);
+    let nndc = film_ndc(vec2<f32>(tc), P.jitter.xy, P.size.xy);
     let ndir = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (nndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (nndc.y * P.cam_pos.w));
     let np = P.cam_pos.xyz + ndir * nv2.x;
     if (abs(dot(s.n, np - s.p)) > 0.05 * ref_dist + 0.02 || abs(nv2.x - ref_dist) > 0.10 * ref_dist + 0.03) { return z; }
@@ -681,7 +681,7 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
 }
 
 fn ireuse_cam_dir(tc: vec2<i32>, jx: f32, jy: f32, sz: vec2<u32>, tan_fov: f32, aspect: f32, fwd: vec3<f32>, right: vec3<f32>, up: vec3<f32>) -> vec3<f32> {
-    let ndc = vec2<f32>((f32(tc.x) + jx) / f32(sz.x) * 2.0 - 1.0, 1.0 - (f32(tc.y) + jy) / f32(sz.y) * 2.0);
+    let ndc = film_ndc(vec2<f32>(tc), vec2<f32>(jx,jy), sz);
     return normalize(fwd + right * (ndc.x * tan_fov * aspect) + up * (ndc.y * tan_fov));
 }
 
@@ -874,7 +874,7 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                     dot(d_cam, P.lt_cam[2].xyz) / (z_cam * P.lt_cam[0].w * P.lt_cam[1].w),
                     dot(d_cam, P.lt_cam[3].xyz) / (z_cam * P.lt_cam[0].w)
                 );
-                let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                let uv = film_history_uv(ndc);
                 if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
                     let fcoord = uv * vec2<f32>(P.ltile2.xy) - 0.5;
                     let base_c = vec2<i32>(floor(fcoord));
@@ -1260,7 +1260,7 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
         let n0 = normalize(normal + vec3<f32>(1e-6));
         let r_clamp = max(rough, 0.02);
         let a2 = r_clamp * r_clamp * r_clamp * r_clamp;
-        let ndc0 = ((vec2<f32>(gid.xy) + P.jitter.xy) / vec2<f32>(P.size.xy) * 2.0 - 1.0) * vec2<f32>(1.0, -1.0);
+        let ndc0 = film_ndc(vec2<f32>(gid.xy), P.jitter.xy, P.size.xy);
         let d0 = normalize(P.cam_fwd.xyz + P.cam_right.xyz * ndc0.x * P.cam_pos.w * P.cam_fwd.w + P.cam_up.xyz * ndc0.y * P.cam_pos.w);
         let x0 = P.cam_pos.xyz + d0 * px.color.w;
         let v0 = -d0;
@@ -1291,7 +1291,7 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
             var l = dir_unpack(gj.z);
             let st = gj.w;
             if (k > 0u && st > 0.0 && st < 1.0e3) {
-                let ndcj = ((vec2<f32>(tc) + P.jitter.xy) / vec2<f32>(P.size.xy) * 2.0 - 1.0) * vec2<f32>(1.0, -1.0);
+                let ndcj = film_ndc(vec2<f32>(tc), P.jitter.xy, P.size.xy);
                 let dj = normalize(P.cam_fwd.xyz + P.cam_right.xyz * ndcj.x * P.cam_pos.w * P.cam_fwd.w + P.cam_up.xyz * ndcj.y * P.cam_pos.w);
                 let xj = P.cam_pos.xyz + dj * tj;
                 l = normalize(xj + l * st - x0);
@@ -1320,7 +1320,7 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
         (any(specular.rgb > vec3<f32>(0.005)) || diffuse.w > 0.0)) {
         cur_depth = 1u;
         mirror_path = true;
-        let ndc = ((vec2<f32>(gid.xy) + P.jitter.xy) / vec2<f32>(P.size.xy) * 2.0 - 1.0) * vec2<f32>(1.0, -1.0);
+        let ndc = film_ndc(vec2<f32>(gid.xy), P.jitter.xy, P.size.xy);
         let d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * ndc.x * P.cam_pos.w * P.cam_fwd.w + P.cam_up.xyz * ndc.y * P.cam_pos.w);
         let x = P.cam_pos.xyz + d * px.color.w;
         let width = px.color.w * 2.0 * P.cam_pos.w / lod_height();
@@ -1367,7 +1367,7 @@ fn media_train(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = P.size.y;
     let px = min(u32(r4.x * f32(w)), w - 1u);
     let py = min(u32(r4.y * f32(h)), h - 1u);
-    let ndc = vec2<f32>((f32(px) + r4.z) / f32(w) * 2.0 - 1.0, 1.0 - (f32(py) + r4.w) / f32(h) * 2.0);
+    let ndc = film_ndc(vec2<f32>(f32(px),f32(py)), r4.zw, P.size.xy);
     let d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
     let o = P.cam_pos.xyz;
     let fd = first_depth(py * w + px);
@@ -1425,7 +1425,7 @@ fn media_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     cur_depth = 0u;
     mirror_path = false;
     var px = accum[pix];
-    let ndc = vec2<f32>((f32(gid.x) + P.jitter.x) / f32(w) * 2.0 - 1.0, 1.0 - (f32(gid.y) + P.jitter.y) / f32(h) * 2.0);
+    let ndc = film_ndc(vec2<f32>(gid.xy), P.jitter.xy, P.size.xy);
     let d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
     let ft = first_depth(pix);
     let mm = media_march(P.cam_pos.xyz, d, select(1.0e30, ft, ft > 0.0), true, rng_dim(D_MEDIA));
