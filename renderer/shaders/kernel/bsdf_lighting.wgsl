@@ -507,6 +507,37 @@ fn sample_env(rd: u32) -> vec3<f32> {
     return vec3<f32>(sin(theta) * sin(phi), cos(theta), -sin(theta) * cos(phi));
 }
 
+// 只改表面采样的提议分布。共面的点回退原分布，前后向使用同一着色点而非偏移的阴影原点。
+fn aperture_mix(x: vec3<f32>) -> f32 {
+    if (P.aperture[0].w <= 0.0) { return 0.0; }
+    let n = normalize(cross(P.aperture[1].xyz, P.aperture[2].xyz));
+    return select(0.0, P.aperture[0].w, abs(dot(P.aperture[0].xyz - x, n)) > 1e-4);
+}
+fn surface_env_pdf(x: vec3<f32>, d: vec3<f32>) -> f32 {
+    let a = aperture_mix(x);
+    let base = (1.0 - a) * env_pdf(d);
+    if (a == 0.0) { return base; }
+    let u = P.aperture[1]; let v = P.aperture[2];
+    let n = cross(u.xyz, v.xyz);
+    let denom = dot(n, d);
+    if (denom == 0.0) { return base; }
+    let delta = P.aperture[0].xyz - x;
+    let t = dot(n, delta) / denom;
+    if (t <= 0.0) { return base; }
+    let local = d * t - delta;
+    if (abs(dot(local, u.xyz)) * u.w > 1.0 || abs(dot(local, v.xyz)) * v.w > 1.0) { return base; }
+    // dA 到 dω：r²/(A |cos|)，A = 4 |u × v|。
+    return base + a * t * t / (4.0 * abs(denom));
+}
+fn sample_surface_env(x: vec3<f32>, rd: u32) -> vec3<f32> {
+    let a = aperture_mix(x);
+    if (a > 0.0 && rng1(rng_sub(rd, 0x6a01u)) < a) {
+        let uv = rng2(rd) * 2.0 - 1.0;
+        return normalize(P.aperture[0].xyz - x + uv.x * P.aperture[1].xyz + uv.y * P.aperture[2].xyz);
+    }
+    return sample_env(rd);
+}
+
 fn power_heuristic(a: f32, b: f32) -> f32 {
     let a2 = a * a;
     return a2 / max(a2 + b * b, 1e-20);
@@ -528,11 +559,16 @@ fn offset_origin(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 // What a BSDF-sampled ray (solid-angle pdf `pdf`; 0 = the camera ray, no MIS) that left the scene brings back: the
 // environment and the directional lights' disks, MIS-weighted against their sampling in `direct_light`.
 fn sky_mis(d: vec3<f32>, pdf: f32) -> vec3<f32> {
+    return sky_mis_from(d, pdf, vec4<f32>(0.0));
+}
+fn sky_mis_from(d: vec3<f32>, pdf: f32, origin: vec4<f32>) -> vec3<f32> {
     // three.js scene.background: what camera rays (and paths bent straight through glass) see where nothing is.
     if (has(F_BACKGROUND) && pdf <= 0.0) { return P.background.rgb; }
     var wgt = 1.0;
     if (pdf > 0.0 && P.counts2.y != 0u) {
-        wgt = power_heuristic(pdf, env_pdf(d));
+        var p_env = env_pdf(d);
+        if (origin.w > 0.0 && P.aperture[0].w > 0.0) { p_env = surface_env_pdf(origin.xyz, d); }
+        wgt = power_heuristic(pdf, p_env);
     }
     var c = env_radiance(d) * wgt;
     // (On a planet the camera sees the bake itself: space, the limb, black below the dipped horizon.)
@@ -1183,10 +1219,10 @@ fn env_sampled() -> bool { return P.counts2.y != 0u && (P.env.x > 0.5 || luminan
 
 // The sky's light sample at a surface (`o`: its shadow rays' origin): one direction by the map, MIS against the BSDF.
 fn env_light(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>) -> vec3<f32> {
-    let l = sample_env(rng_dim(D_ENV));
+    let l = sample_surface_env(s.p, rng_dim(D_ENV));
     let f = eval_bsdf(s, lb, v, l);
     if (any(f > vec3<f32>(0.0))) {
-        let pdf_e = env_pdf(l);
+        let pdf_e = surface_env_pdf(s.p, l);
         if (pdf_e > 0.0) {
             if (fast_bounce_on()) {
                 var rad_e = env_radiance(l);

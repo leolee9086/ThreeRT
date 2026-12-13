@@ -596,7 +596,7 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
             tr *= mh.tr;
         }
         if (miss) {
-            vx.gather = g + tr * sky_mis(l, pdf);
+            vx.gather = g + tr * sky_mis_from(l, pdf, vec4<f32>(s.p, 1.0));
             if (k == 0u) { vtx0 = vx; } else { vtx1 = vx; }
             break;
         }

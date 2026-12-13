@@ -136,6 +136,7 @@ struct Params {
     word_first: array<vec4<u32>, 2>, // each stream's first word in `words` (heap.rs `Stream`): environment CDF (0), procedural data, vertex colours, the instances' rows; the triangles' indices, the cutouts' maps
     live_first: array<vec4<u32>, 2>, // the merged layout: each of group 1's vec4 sections' first vec4 in `ML.vecs` (heap.rs `Live`): cache values (0), refl, motion, direct; lists, first hits, (the first hits' vec4s), -
     live_len: vec4<u32>,   // and the vec4s of refl, motion, direct, lists
+    aperture: array<vec4<f32>, 3>,
 };
 
 // (`TriAttr`, a triangle's attributes, and `Pixel`, a sample in `accum`: records.wgsl.)

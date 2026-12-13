@@ -715,6 +715,16 @@ impl LiveCore {
         Ok(core)
     }
 
+    /// 采光口是采样分布而非发光体。世界坐标半轴，保留至少 5% 的全域天空提议。
+    pub fn set_sky_aperture(&mut self, center: [f32; 3], u: [f32; 3], v: [f32; 3], probability: f32) -> anyhow::Result<()> {
+        let (c, u, v) = (glam::Vec3::from(center), glam::Vec3::from(u), glam::Vec3::from(v));
+        anyhow::ensure!(c.is_finite() && (0.0..=0.95).contains(&probability), "invalid aperture");
+        let (a, b) = (u.length_squared(), v.length_squared());
+        anyhow::ensure!((1e-8..1e12).contains(&a) && (1e-8..1e12).contains(&b) && u.dot(v).abs() <= 1e-5*a.sqrt()*b.sqrt(), "invalid aperture axes");
+        self.sc.base.aperture = [c.extend(probability).to_array(), u.extend(a.recip()).to_array(), v.extend(b.recip()).to_array()];
+        Ok(())
+    }
+
     /// Change the rendering settings given (live/rendering.rs); from the next frame.
     pub fn set_rendering(&mut self, r: RenderingRequest) {
         if let Some(q) = r.quality {

@@ -236,6 +236,8 @@ pub struct Params {
     /// the last four's lengths. As written: zeros (the kernel asks the buffers).
     pub live_first: [[u32; 4]; 2],
     pub live_len: [u32; 4],
+    /// 矩形窗洞：中心与混合概率、两条正交半轴及长度的倒数平方。
+    pub aperture: [[f32; 4]; 3],
 }
 
 /// A vertex's bytes (`indexed::Vertex`): the stride the acceleration structures read positions by.

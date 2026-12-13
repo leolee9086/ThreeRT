@@ -854,6 +854,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var spec_lobe = false;
     var spec_t = 0.0;
     var last_pdf = 0.0;
+    var last_surface = vec4<f32>(0.0);
     // The camera hit's specular-lobe sample for the reflection resolve: direction, lobe pdf, path weight, albedo E;
     // and whether the camera hit's sample went through glass.
     var refl_l = vec3<f32>(0.0);
@@ -1020,6 +1021,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (depth == last) { break; }
                 let nd = sample_hg(d, tk.g);
                 last_pdf = hg_phase(tk.g, dot(nd, d));
+                last_surface = vec4<f32>(0.0);
                 specular_bounce = false;
                 behind_glass = false;
                 bent = false;
@@ -1041,7 +1043,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (hit.tri == 0xffffffffu) {
             var c: vec3<f32>;
             if (depth == 0u || bent) { c = thr * camera_sky(d); }
-            else { c = thr * sky_mis(d, last_pdf); }
+            else { c = thr * sky_mis_from(d, last_pdf, last_surface); }
             if (depth > 1u && !straight) {
                 let lum = luminance(c);
                 if (lum > clamp_v) { c *= clamp_v / lum; }
@@ -1325,6 +1327,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             bent = false;
         } else {
             last_pdf = pdf;
+            last_surface = vec4<f32>(s.p, 1.0);
             specular_bounce = false;
             behind_glass = false;
             bent = false;
