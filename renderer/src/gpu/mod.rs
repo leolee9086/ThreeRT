@@ -3,6 +3,9 @@
 use crate::heap::{Heap, Live, Section, Stream, Table};
 use crate::scene::Scene;
 use anyhow::{anyhow, Result};
+
+/// 宿主的设备构造入口。实现必须使用传入的适配器并满足原有特性与限制。
+pub type DeviceFactory = fn(&wgpu::Adapter, &wgpu::DeviceDescriptor<'_>) -> Result<(wgpu::Device, wgpu::Queue)>;
 use web_time::Instant;
 use wgpu::util::DeviceExt;
 
@@ -900,6 +903,16 @@ impl Gpu {
         options: GpuOptions,
         ready: impl FnOnce(&wgpu::Instance, &wgpu::Adapter, &wgpu::Device, &wgpu::Queue, bool),
     ) -> Result<Gpu> {
+        Self::new_async_with_factory(options, None, ready).await
+    }
+
+    /// 允许宿主插件在最终适配器上扩充设备能力。只在设备初始化时调用，
+    /// 不更换实例、适配器或预览队列。插件拒绝时仍按原始描述创建设备。
+    pub async fn new_async_with_factory(
+        options: GpuOptions,
+        factory: Option<DeviceFactory>,
+        ready: impl FnOnce(&wgpu::Instance, &wgpu::Adapter, &wgpu::Device, &wgpu::Queue, bool),
+    ) -> Result<Gpu> {
         let explicit = wgpu::Backends::from_env();
         let select = async |backends| {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -986,8 +999,18 @@ impl Gpu {
             experimental_features: if hwrt { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
             ..Default::default()
         };
+        // 先确定唯一设备的所有者，不能让两个后端各自创建设备再混用句柄。
+        let provided = factory.and_then(|open| match open(&adapter, &device_desc) {
+            Ok(pair) => Some(pair),
+            Err(err) => {
+                eprintln!("GPU device provider unavailable: {err:#}");
+                None
+            }
+        });
         #[cfg(dlss)]
-        let (instance, adapter, device, queue, dlss_sdk, dlss_rr) = {
+        let (instance, adapter, device, queue, dlss_sdk, dlss_rr) = if let Some((device, queue)) = provided {
+            (instance, adapter, device, queue, None, false)
+        } else {
             let dlss = if adapter_info.backend == wgpu::Backend::Vulkan && adapter_info.vendor == 0x10de
                 && std::env::var("THREERT_DLSS").is_ok_and(|v| v == "1")
             {
@@ -1010,7 +1033,10 @@ impl Gpu {
             }
         };
         #[cfg(not(dlss))]
-        let (device, queue) = adapter.request_device(&device_desc).await?;
+        let (device, queue) = match provided {
+            Some(pair) => pair,
+            None => adapter.request_device(&device_desc).await?,
+        };
         ready(&instance, &adapter, &device, &queue, hwrt);
         let pipeline_cache = cache_feature.and_then(|_| crate::pipeline_cache::PipelineCache::open(&device, options.pipeline_cache.as_ref()?, &adapter_info)).map(std::sync::Arc::new);
         let whole_tables = !merged && !options.table_views_on(merged, cfg!(target_os = "android"));
