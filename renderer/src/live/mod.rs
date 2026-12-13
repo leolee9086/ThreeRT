@@ -1003,6 +1003,20 @@ impl LiveCore {
         self.prev_cam_time = self.time;
     }
 
+    /// 窗口相机作业可在先导、任意分块和写盘失败时退出。不要将只读缓存或
+    /// 全局投影泄漏给下一次交互；即使工作块尺寸恰好等于视口也必须显式恢复。
+    pub fn end_film_window(&mut self) {
+        self.sc.base.film_window = [0; 4];
+        self.aspect = self.w as f32 / self.h as f32;
+        self.film_epoch = 0;
+        self.film_pilot = false;
+        self.film_cache_read_only = false;
+        self.light_tiles = None;
+        self.reset_history();
+    }
+
+    pub fn has_film_cache(&self) -> bool { self.cache.is_some() }
+
     /// 用工作网格覆盖完整相机视锥。先导阶段使用独立随机域，不能作为生产样本。
     pub fn begin_film_pilot(&mut self, full:[u32;2]) -> anyhow::Result<()> {
         anyhow::ensure!(self.path_film && full[0]>0 && full[1]>0 && self.cache.is_some(), "film pilot requires a radiance cache");
