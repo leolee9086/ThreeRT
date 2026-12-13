@@ -746,7 +746,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r5 = bitcast<vec4<f32>>(deferred.recs[at + 5u]);
     let pix = r0.x;
     let fl = r0.y;
-    rng_start(vec2<u32>(pix % P.size.x, pix / P.size.x), P.size.z, P.size.w, 0u);
+    rng_start(vec2<u32>(pix % P.size.x, pix / P.size.x) + P.film_window.xy, P.size.z, P.size.w, 0u);
     let depth = (fl >> 8u) & 0x3fu;
     cur_depth = depth;
     mirror_path = (fl & DF_MIRROR) != 0u;

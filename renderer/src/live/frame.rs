@@ -489,9 +489,10 @@ impl LiveCore {
         // This frame's sub-pixel jitter (Halton 2, 3), every camera ray's: 8 phases at
         // full resolution, as many more as an output pixel has fewer traced ones (8 / scale^2: the upscaler needs each
         // output pixel visited), in the 12 bits a side the samples carry it in.
+        let sample_frame=self.frame.wrapping_sub(self.film_epoch);
         let guide_jitter = {
             let quant = |v: f32| (v * 4095.0).round() / 4095.0;
-            (quant(halton(self.frame % 8 + 1, 2)), quant(halton(self.frame % 8 + 1, 3)))
+            (quant(halton(sample_frame % 8 + 1, 2)), quant(halton(sample_frame % 8 + 1, 3)))
         };
         // (The traced samples stay at their pixels' centres where the output has guides of its own: a sample that
         // moves over its pixel changes surface at an edge and texel under a normal map, and its history starts
@@ -502,7 +503,7 @@ impl LiveCore {
         } else {
             let phases = ((8.0 * (w as f32 / iw as f32) * (h as f32 / ih as f32)).round() as u32).clamp(8, 512);
             let quant = |v: f32| (v * 4095.0).round() / 4095.0;
-            (quant(halton(self.frame % phases + 1, 2)), quant(halton(self.frame % phases + 1, 3)))
+            (quant(halton(sample_frame % phases + 1, 2)), quant(halton(sample_frame % phases + 1, 3)))
         };
         // The light tiles (pathtrace.wgsl "Light tiles"), in a scene whose local lights are resampled (gpu::F_LISTS):
         // the lists the last frame built, for this frame's paths (none after a reset: its reports were another
@@ -511,7 +512,7 @@ impl LiveCore {
         if self.reset || !tiles_on {
             self.light_tiles = None;
         }
-        let tile_at = (((halton(self.frame % 64 + 1, 2) * 8.0) as u32).min(7), ((halton(self.frame % 64 + 1, 3) * 8.0) as u32).min(7));
+        let tile_at = (((halton(sample_frame % 64 + 1, 2) * 8.0) as u32).min(7), ((halton(sample_frame % 64 + 1, 3) * 8.0) as u32).min(7));
         // Something moves (triangles re-transformed, instances' transforms): the kernel writes motion vectors.
         let moving = self.sc.moving_instances || gpu::Gpu::particle_meshes(&self.sc.up);
         // (Whether this frame's first sample ran the emitter weight passes with their timestamps.)
@@ -629,7 +630,8 @@ impl LiveCore {
             p.cam_fwd = [cam.fwd.x, cam.fwd.y, cam.fwd.z, self.aspect];
             p.cam_right = [cam.right.x, cam.right.y, cam.right.z, 0.0];
             p.cam_up = [cam.up.x, cam.up.y, cam.up.z, 1.0];
-            p.size = [iw, ih, self.frame.wrapping_mul(16).wrapping_add(k), crate::rng_seed()];
+            if p.film_window[3]>0 {p.cam_fwd[3]=p.film_window[2] as f32/p.film_window[3] as f32;}
+            p.size = [iw, ih, sample_frame.wrapping_mul(16).wrapping_add(k), crate::rng_seed()];
             p.counts2[2] = if ih < h { h } else { 0 };
             p.misc[1] = if self.view.exposure_settings.ae2[3] > 0.5 { self.adapted_exposure } else { self.view.exposure };
             p.misc[3] = k as f32;

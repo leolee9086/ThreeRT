@@ -42,6 +42,7 @@ const LOD_BIAS: f32 = 0.5;
 
 // Pixel footprint for texture LOD: the output resolution when tracing below it (upsampled like UE TSR's mip bias).
 fn lod_height() -> f32 {
+    if (P.film_window.w > 0u) { return f32(P.film_window.w); }
     return f32(select(P.size.y, P.counts2.z, P.counts2.z > 0u));
 }
 // Local lights: up to RIS_EXACT are evaluated exhaustively, more are resampled from RIS_M candidates (one shadow ray).
@@ -137,6 +138,7 @@ struct Params {
     live_first: array<vec4<u32>, 2>, // the merged layout: each of group 1's vec4 sections' first vec4 in `ML.vecs` (heap.rs `Live`): cache values (0), refl, motion, direct; lists, first hits, (the first hits' vec4s), -
     live_len: vec4<u32>,   // and the vec4s of refl, motion, direct, lists
     aperture: array<vec4<f32>, 3>,
+    film_window: vec4<u32>, // pixel origin and full film dimensions, zero outside tiled capture
 };
 
 // (`TriAttr`, a triangle's attributes, and `Pixel`, a sample in `accum`: records.wgsl.)

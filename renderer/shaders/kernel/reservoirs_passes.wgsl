@@ -85,7 +85,7 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         res_store(lreuse_slot(curr_bank, pix) + 2u, vec4<f32>(0.0));
         return;
     }
-    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    rng_start(gid.xy + P.film_window.xy, P.size.z, P.size.w, 0u);
     cur_depth = 0u;
     mirror_path = false;
     rays_off = false;
@@ -735,7 +735,7 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         res_store(ireuse_hist_slot(curr_bank, pix) + 2u, vec4<f32>(0.0));
         return;
     }
-    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    rng_start(gid.xy + P.film_window.xy, P.size.z, P.size.w, 0u);
     cur_depth = 0u;
     let rd = rng_dim(D_BSDF);
     let dist1 = cv2.x;
@@ -1004,7 +1004,7 @@ fn indirect_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cs = ireuse_cand_slot(pix);
     let sv2 = res_load(cs + 2u);
     if (!(sv2.x > 0.0)) { return; }
-    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    rng_start(gid.xy + P.film_window.xy, P.size.z, P.size.w, 0u);
     cur_depth = 0u;
     rays_off = LIVE && P.jitter.z > 0.5;
     let rd = rng_dim(D_BSDF);
@@ -1169,7 +1169,7 @@ fn direct(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pix = gid.y * w + gid.x;
     let at = surf_load(pix);
     if (!at.lit) { return; }
-    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    rng_start(gid.xy + P.film_window.xy, P.size.z, P.size.w, 0u);
     cur_depth = 0u;
     mirror_path = false;
     rays_off = LIVE && P.jitter.z > 0.5;
@@ -1421,7 +1421,7 @@ fn media_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = P.size.y;
     if (!has(F_MEDIA) || P.time.w < 0.5 || gid.x >= w || gid.y >= h) { return; }
     let pix = gid.y * w + gid.x;
-    rng_start(gid.xy, P.size.z, P.size.w ^ 0x51ed27u, 3u);
+    rng_start(gid.xy + P.film_window.xy, P.size.z, P.size.w ^ 0x51ed27u, 3u);
     cur_depth = 0u;
     mirror_path = false;
     var px = accum[pix];

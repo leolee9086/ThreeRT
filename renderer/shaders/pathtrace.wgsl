@@ -231,7 +231,9 @@ fn camera_ray(gid: vec2<u32>, cam: vec4<f32>) -> CamRay {
         jx = P.jitter.x;
         jy = P.jitter.y;
     }
-    let ndc = vec2<f32>((f32(gid.x) + jx) / f32(w) * 2.0 - 1.0, 1.0 - (f32(gid.y) + jy) / f32(h) * 2.0);
+    let pixel = gid + P.film_window.xy;
+    let extent = select(vec2<u32>(w,h),P.film_window.zw,P.film_window.w > 0u);
+    let ndc = vec2<f32>((f32(pixel.x) + jx) / f32(extent.x) * 2.0 - 1.0, 1.0 - (f32(pixel.y) + jy) / f32(extent.y) * 2.0);
     var d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
     var o = P.cam_pos.xyz;
     if (P.cam_right.w > 0.0) {
@@ -427,7 +429,7 @@ fn first_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = P.size.x;
     let h = P.size.y;
     if (gid.x >= w || gid.y >= h || first_len() < 2u * w * h) { return; }
-    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    rng_start(gid.xy + P.film_window.xy, P.size.z, P.size.w, 0u);
     cur_depth = 0u;
     mirror_path = false;
     let pix = gid.y * w + gid.x;
@@ -469,7 +471,9 @@ fn first_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
 // pixel's own (what it sees directly and that sun light) and the distance; the albedo and the normal (`dir_pack`).
 // P.size is the output's here.
 fn camera_ray_wh(gid: vec2<u32>, w: u32, h: u32, jx: f32, jy: f32, cam: vec4<f32>) -> CamRay {
-    let ndc = vec2<f32>((f32(gid.x) + jx) / f32(w) * 2.0 - 1.0, 1.0 - (f32(gid.y) + jy) / f32(h) * 2.0);
+    let pixel = gid + P.film_window.xy;
+    let extent = select(vec2<u32>(w,h),P.film_window.zw,P.film_window.w > 0u);
+    let ndc = vec2<f32>((f32(pixel.x) + jx) / f32(extent.x) * 2.0 - 1.0, 1.0 - (f32(pixel.y) + jy) / f32(extent.y) * 2.0);
     var d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
     var o = P.cam_pos.xyz;
     if (P.cam_right.w > 0.0) {
@@ -531,7 +535,7 @@ fn guides(
     let jy = select(P.jitter.y, f32((P.procs.w >> 20u) & 0xfffu) / 4095.0, adapt);
     let scale_xy = vec2<f32>(f32(iw), f32(ih)) / vec2<f32>(f32(max(w, 1u)), f32(max(h, 1u)));
     let pix = gid.y * w + gid.x;
-    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    rng_start(gid.xy + P.film_window.xy, P.size.z, P.size.w, 0u);
     cur_depth = 0u;
     mirror_path = false;
     rays_off = false;
@@ -831,7 +835,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let apart = surf_room();
     if (apart && P.misc.w < 0.5) { surf_none(pix); }
     if (jspec_on()) { jspec_none(pix); }
-    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    rng_start(gid.xy + P.film_window.xy, P.size.z, P.size.w, 0u);
     cur_depth = 0u;
     let cr = camera_ray(gid.xy, rng4(rng_dim(D_CAMERA)));
     var d = cr.d;
