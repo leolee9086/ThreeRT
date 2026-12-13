@@ -527,7 +527,7 @@ impl LiveCore {
             if p.background[3] == 0.0 && self.background_ev != 0.0 {
                 p.background[3] = -self.background_ev.exp2();
             }
-            p.motion[1] = reconstruction.raw_signal() as u32 as f32;
+            p.motion[1] = (self.path_film || reconstruction.raw_signal()) as u32 as f32;
             if let Some((row, at, size, cam)) = self.light_tiles {
                 (p.ltile[0], p.ltile[1], p.ltile[2]) = (1, row, at);
                 p.ltile2 = [size.0, size.1, 0, 0];
@@ -565,7 +565,7 @@ impl LiveCore {
                 && self.targets.kernel.reservoirs.as_ref().is_some_and(|r| {
                     r.size >= (21 * self.lreuse_cap as u64) * 16
                 });
-            let jspec_active = g.is_native_tier()
+            let jspec_active = !self.path_film && g.is_native_tier()
                 && reconstruction.guides()
                 && self.rays
                 && k == 0
@@ -893,7 +893,7 @@ impl LiveCore {
             size: [w, h, self.frame, (self.reset || cut || reconstruction.history_free()) as u32],
             misc: [self.view.exposure, cap, self.vignette, b.on as u32 as f32],
             misc2: [1.0, SAMPLE_CEILING, shutter, spp.max(1) as f32],
-            mode: [self.view_mode, self.reconstructor.white_units() as u32, self.live_lighting() as u32, reconstruction.raw_signal() as u32],
+            mode: [self.view_mode, self.reconstructor.white_units() as u32, self.live_lighting() as u32, (self.path_film || reconstruction.raw_signal()) as u32],
             post: self.post,
             ae: self.view.exposure_settings.ae,
             ae2: self.view.exposure_settings.ae2,
@@ -1120,6 +1120,9 @@ impl LiveCore {
         let interp_buf = self.frame_gen.has_generated_frame().then(|| self.frame_gen.output_buffer()).flatten();
         extra(&mut e, SceneFrame {
             display: &self.targets.out, interpolated: interp_buf,
+            film: (self.path_film && spp == 1 && (iw, ih) == (w, h)).then(|| (
+                self.targets.accum.as_entire_binding(), self.targets.kernel.direct.binding(),
+            )),
             radiance: self.targets.buf("fa").binding(), motion: self.targets.buf("sample_vel").binding(),
             auto_exposure: self.targets.buf("ae_state").binding(),
             exposure: self.view.exposure, automatic: self.view.exposure_settings.ae2[3] > 0.5,
