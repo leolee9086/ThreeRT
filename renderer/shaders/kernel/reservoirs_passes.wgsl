@@ -366,6 +366,7 @@ fn load_spatial_nb(gid_xy: vec2<u32>, j: u32, rot: f32, radius: f32, nb_cap: f32
     let off = vec2<i32>(round(vec2<f32>(cos(ak), sin(ak)) * rk));
     let tc = vec2<i32>(gid_xy) + off;
     if (all(off == vec2<i32>(0)) || tc.x < 0 || tc.y < 0 || u32(tc.x) >= w || u32(tc.y) >= h) { return z; }
+    if (P.film_window.w > 0u && any(vec2<u32>(tc) + P.film_window.xy >= P.film_window.zw)) { return z; }
     let nb_pix = u32(tc.y) * w + u32(tc.x);
     let nb_slot = lreuse_slot(2u, nb_pix);
     let nv2 = res_load(nb_slot + 2u);
@@ -1040,7 +1041,9 @@ fn indirect_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let live_lit = (P.ltile2.w & 8u) != 0u || anim_surf;
     let nb_cap = select(3.0, 2.0, live_lit);
-    let radius = clamp(0.010 * f32(min(w, h)), 2.0, 4.0);
+    // 邻域半径属于相机，不应随 GPU 工作块尺寸改变。
+    let logical = select(P.size.xy, P.film_window.zw, P.film_window.w > 0u);
+    let radius = clamp(0.010 * f32(min(logical.x, logical.y)), 2.0, 4.0);
     let rot = rng1(rng_sub(rd, 0x4410u)) * (2.0 * PI);
     let max_nb = select(2u, select(2u, 1u, w_ind > 0.0 && c0 >= 3.0), adapt_ind);
     var nb_found = false;
@@ -1057,6 +1060,7 @@ fn indirect_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
         let off = vec2<i32>(round(vec2<f32>(cos(ak), sin(ak)) * rk));
         let tc = vec2<i32>(gid.xy) + off;
         if (all(off == vec2<i32>(0)) || tc.x < 0 || tc.y < 0 || u32(tc.x) >= w || u32(tc.y) >= h) { continue; }
+        if (P.film_window.w > 0u && any(vec2<u32>(tc) + P.film_window.xy >= P.film_window.zw)) { continue; }
         let nb_pix = u32(tc.y) * w + u32(tc.x);
         let nb_cs = ireuse_cand_slot(nb_pix);
         let nv2 = res_load(nb_cs + 2u);
