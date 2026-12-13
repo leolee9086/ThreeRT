@@ -562,7 +562,7 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         var g = direct_light(s, wl, v);
         lights_only = false;
         let dir_k = g;
-        if (env_sampled()) { g += env_light(s, wl, v, offset_origin(s.p, s.ng)); }
+        if (env_sampled()) { g += sample_sky_light(s, wl, v, offset_origin(s.p, s.ng), true); }
         var vx = TrainVtx(sl, sb1, sb2, cr1, cr2, cr4, 0.0, dir_k, g, vec3<f32>(0.0));
         n = k + 1u;
         let l = sample_bsdf(s, wl, v);

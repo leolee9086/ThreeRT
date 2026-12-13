@@ -1219,6 +1219,19 @@ fn env_sampled() -> bool { return P.counts2.y != 0u && (P.env.x > 0.5 || luminan
 
 // The sky's light sample at a surface (`o`: its shadow rays' origin): one direction by the map, MIS against the BSDF.
 fn env_light(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>) -> vec3<f32> {
+    return sample_sky_light(s, lb, v, o, false);
+}
+
+// 缓存白漫反射的竞争项只有直接逃逸的单段射线。若先命中界面，训练器
+// 不会沿折射方向继续到天空，不能扣除不存在的竞争项。无介质时保留原快路径。
+fn sky_sample_weight(cache_gather: bool, o: vec3<f32>, pdf: f32, s: Surface, lb: Lobes, v: vec3<f32>, l: vec3<f32>) -> f32 {
+    let w = light_mis(pdf, s, lb, v, l);
+    if (cache_gather && has(F_GLASS) && w < 1.0) {
+        if (trace(o, l, INF, TRACE_CLOSEST).tri != 0xffffffffu) { return 1.0; }
+    }
+    return w;
+}
+fn sample_sky_light(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, cache_gather: bool) -> vec3<f32> {
     let l = sample_surface_env(s.p, rng_dim(D_ENV));
     let f = eval_bsdf(s, lb, v, l);
     if (any(f > vec3<f32>(0.0))) {
@@ -1227,7 +1240,7 @@ fn env_light(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>) -> vec3<f32> {
             if (fast_bounce_on()) {
                 var rad_e = env_radiance(l);
                 if (all(rad_e <= vec3<f32>(0.0))) { return vec3<f32>(0.0); }
-                let w_ub = select(power_heuristic(pdf_e, pdf_bsdf(s, lb, v, l)), 1.0, nee_alone || has(F_MASKED));
+                let w_ub = select(power_heuristic(pdf_e, pdf_bsdf(s, lb, v, l)), 1.0, nee_alone || has(F_MASKED) || (cache_gather && has(F_GLASS)));
                 let ub = rad_e * f * (w_ub / pdf_e);
                 let um = max(ub.x, max(ub.y, ub.z));
                 let env_thr = 0.0012 * P.misc.x;
@@ -1237,11 +1250,11 @@ fn env_light(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>) -> vec3<f32> {
                     rad_e /= q_e;
                 }
                 let vis = sky_tr(light_origin(s, o, l), l, rng_dim(D_ENV_VIS));
-                if (any(vis > vec3<f32>(0.0))) { return rad_e * f * light_mis(pdf_e, s, lb, v, l) / pdf_e * tr3(vis); }
+                if (any(vis > vec3<f32>(0.0))) { return rad_e * f * sky_sample_weight(cache_gather, o, pdf_e, s, lb, v, l) / pdf_e * tr3(vis); }
                 return vec3<f32>(0.0);
             }
             let vis = sky_tr(light_origin(s, o, l), l, rng_dim(D_ENV_VIS));
-            if (any(vis > vec3<f32>(0.0))) { return env_radiance(l) * f * light_mis(pdf_e, s, lb, v, l) / pdf_e * tr3(vis); }
+            if (any(vis > vec3<f32>(0.0))) { return env_radiance(l) * f * sky_sample_weight(cache_gather, o, pdf_e, s, lb, v, l) / pdf_e * tr3(vis); }
         }
     }
     return vec3<f32>(0.0);

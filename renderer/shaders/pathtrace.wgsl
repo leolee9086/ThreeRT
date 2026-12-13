@@ -1116,7 +1116,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             break;
         }
         // Live: the path ends in the radiance cache at its first bounce (`cache_end`).
-        if (cache_on() && depth >= 1u && !(has(F_GLASS) && s.transmission > 0.0)) {
+        // 纯透射前缀仍是相机路径；散射后才能以辐照度缓存近似后续光照。
+        if (cache_on() && depth >= 1u && !straight && !(has(F_GLASS) && s.transmission > 0.0)) {
             let adapt_fin = adaptive_finish_on();
             var hit_light = spec_lobe && rough0 < 0.4 && depth == 1u;
             var e_pre = vec4<f32>(0.0);
