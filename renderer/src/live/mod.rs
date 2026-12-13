@@ -75,6 +75,22 @@ pub(crate) use targets::Targets;
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::{parse_cmd, parse_launch, parse_opts, run, save_bgra};
 pub use frame_gen::FrameGenerationStatus;
+
+/// 最终提交前的场景数据。绑定保留原始偏移和长度，不能跨尺寸变化缓存。
+pub struct SceneFrame<'a> {
+    pub display: &'a wgpu::Buffer,
+    pub interpolated: Option<&'a wgpu::Buffer>,
+    /// 输出分辨率的线性颜色，尚未乘曝光。
+    pub radiance: wgpu::BindingResource<'a>,
+    /// 内部分辨率的 xy 当前减前帧（以输出像素计），z 深度，w 反应系数。
+    pub motion: wgpu::BindingResource<'a>,
+    pub auto_exposure: wgpu::BindingResource<'a>,
+    pub exposure: f32,
+    pub automatic: bool,
+    pub size: [u32; 2],
+    pub trace_size: [u32; 2],
+    pub reset: bool,
+}
 pub use reconstruction::{JointGuides, JointProvider, Method, Prepared, Reconstruction, ReconstructionFrame, ReconstructionSize, ReconstructionStatus, Skip, UpscaleProvider};
 pub use rendering::{next_method, FrameGeneration, Latency, Quality, RenderingControl, RenderingRequest, RenderingStatus};
 use frame_gen::FrameGenerator;

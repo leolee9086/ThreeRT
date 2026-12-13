@@ -311,6 +311,16 @@ impl LiveCore {
         mut mid_present: Option<&mut dyn FnMut(&gpu::Gpu)>,
         extra: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer, Option<&wgpu::Buffer>),
     ) {
+        self.render_with_inputs(spp, mid_present.take(), |encoder, frame| extra(encoder, frame.display, frame.interpolated));
+    }
+
+    /// 在同一次提交内借用场景缓冲；没有消费者时不复制、也不创建附加纹理。
+    pub fn render_with_inputs(
+        &mut self,
+        spp: u32,
+        mut mid_present: Option<&mut dyn FnMut(&gpu::Gpu)>,
+        extra: impl FnOnce(&mut wgpu::CommandEncoder, SceneFrame<'_>),
+    ) {
         // A dynamic sky's bake that finished since the last frame (time of day).
         self.take_sky();
         // Runs of the light list retired since the last frame: their records say so, and the weights follow.
@@ -1108,7 +1118,13 @@ impl LiveCore {
             e.copy_buffer_to_buffer(&count.buffer, count.offset, read, 0, 4);
         }
         let interp_buf = self.frame_gen.has_generated_frame().then(|| self.frame_gen.output_buffer()).flatten();
-        extra(&mut e, &self.targets.out, interp_buf);
+        extra(&mut e, SceneFrame {
+            display: &self.targets.out, interpolated: interp_buf,
+            radiance: self.targets.buf("fa").binding(), motion: self.targets.buf("sample_vel").binding(),
+            auto_exposure: self.targets.buf("ae_state").binding(),
+            exposure: self.view.exposure, automatic: self.view.exposure_settings.ae2[3] > 0.5,
+            size: [w,h], trace_size: [iw,ih], reset: self.reset || cut || provider_failed || self.frame == 0,
+        });
         let done = g.queue.submit(before_post.into_iter().flatten().chain(before_present.into_iter().flatten()).chain([e.finish()]));
         if provider_failed { self.history_len = 1.0; }
         if let Some(c) = &self.rendering_control { c.publish(self.rendering_status()); }
