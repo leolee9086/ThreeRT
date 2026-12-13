@@ -926,7 +926,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 chain_flags = c.flags;
                 way = c.way;
                 let is_glass_ch = (c.flags & CHAIN_GLASS) != 0u;
-                last = select(last - min(chain, last), max(1u, select(0u, last - chain, last > chain)), is_glass_ch);
+                // 预追踪玻璃链已经由 GLASS_CHAIN_MAX 限长并将界面传输写入 c.weight。
+                // 它改变的是相机到首个散射面的路径，不能再扣掉该面后方的 GI 预算。
+                // 镜面链仍按原预算计数；回退到随机 BSDF 的路径也保持原深度限制。
+                if (!is_glass_ch) { last -= min(chain, last); }
                 radiance += c.light;
                 e0 += c.light;
                 thr *= c.weight;
