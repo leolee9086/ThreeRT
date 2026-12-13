@@ -91,24 +91,45 @@ impl Passes {
             .collect();
         assert!(over.is_empty(), "live passes over this device's stage storage-buffer limit: {}", over.join(", "));
         let d = &g.device;
+        #[cfg(target_os = "windows")]
+        let timer = std::env::var_os("THREERT_GPU_TIMING").map(|_| std::time::Instant::now());
         let src = live_source_for(g.subgroups);
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("live"), source: wgpu::ShaderSource::Wgsl(src) });
         let pipe = |name: &str, layout: &wgpu::BindGroupLayout| {
             let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
             d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&pl), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: g.cache() })
         };
-        // A layout a pass, of the bindings it uses (omitting native-only passes on `WebCompat`).
+        // 先按执行顺序确定布局，再按连续区间构建。仅创建阶段可并行，不能改变绑定或执行索引。
         let mut layouts = vec![];
-        let mut pipes = vec![];
+        let mut descriptors = vec![];
         for &(name, grid) in layout::PASSES {
             if !native_tier && layout::is_native_pass(name) {
                 continue;
             }
             let entries: Vec<wgpu::BindGroupLayoutEntry> = layout::uses(name).iter().map(|&b| layout_entry(layout::BINDINGS.iter().find(|x| x.binding == b).expect("a binding of live.wgsl"))).collect();
             let l = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(name), entries: &entries });
-            pipes.push((name, grid, pipe(name, &l)));
+            descriptors.push((name, grid));
             layouts.push(l);
         }
+        let build = |(i, &(name, grid)): (usize, &(&'static str, layout::Grid))| (name, grid, pipe(name, &layouts[i]));
+        #[cfg(target_os = "windows")]
+        let pipes = {
+            use rayon::prelude::*;
+            let start = timer.map(|_| std::time::Instant::now());
+            let serial = std::env::var_os("THREERT_SERIAL_PASSES").is_some();
+            let pipes: Vec<_> = if serial {
+                descriptors.iter().enumerate().map(build).collect()
+            } else {
+                // 限制并发拆分，避免挤占贴图解码池；IndexedParallelIterator 按输入顺序收集。
+                descriptors.par_iter().enumerate().with_min_len(descriptors.len().div_ceil(4).max(1)).map(build).collect()
+            };
+            if let (Some(t), Some(p)) = (timer, start) {
+                eprintln!("gpu_timing live_layout_us={} live_pipelines_us={}", (p - t).as_micros(), p.elapsed().as_micros());
+            }
+            pipes
+        };
+        #[cfg(not(target_os = "windows"))]
+        let pipes = descriptors.iter().enumerate().map(build).collect();
         g.save_pipeline_cache();
         Passes { layouts, pipes }
     }
