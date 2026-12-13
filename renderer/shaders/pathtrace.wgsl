@@ -897,6 +897,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var chain_flags = 0u;
     var way = 0.0;
     var last = P.counts.z;
+    var transmission_left = select(0u, (P.procs.x >> 8u) & 255u, LIVE);
     let ir_active = ireuse_on();
     var ir_eligible = false;
     var ir_has_hit = false;
@@ -1337,6 +1338,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             specular_bounce = false;
             behind_glass = false;
             bent = false;
+        }
+        // 只有实际抽到的离散透射事件才从独立额度扣除。保持真实顶点序号、
+        // BSDF 权重和俄罗斯轮盘不变，避免对漫反射、粗糙透射和反射重复补偿。
+        if (through && transmission_left > 0u) {
+            transmission_left -= 1u;
+            last += 1u;
         }
         straight = straight && through;
         cone_w = width;
