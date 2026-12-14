@@ -26,6 +26,7 @@ fn in_hmedia(p: vec3<f32>) -> bool {
 // dielectric windows (`GLASS_CHAIN_MAX` interfaces) without homogeneous water media behind them, so primary G-Buffer
 // depth and 3D motion track the interior surface seen through the window.
 fn glass_chain_possible(m: Material) -> bool {
+    if ((m.tex1.z & MAT_INTERIOR) != 0) { return false; }
     // 完整介质路径不预折叠反射，后续命中仍走正常的直接和间接光计算。
     return (P.procs.x & 16u) == 0u && has(F_GLASS) && approx(A_PATH_REG) && m.layer.x >= 0.8
         && (m.params.y < GLASS_DELTA || (has(F_TEX) && m.tex0.z >= 0))
@@ -926,6 +927,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var ir_n2 = vec3<f32>(0.0);
     var ir_l2 = vec3<f32>(0.0);
     var ir_withheld = vec3<f32>(0.0);
+    var interiors: InteriorSet;
     for (var depth = 0u; depth <= last; depth++) {
         cur_depth = depth;
         var hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
@@ -964,6 +966,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         } else {
             hit = trace_segment(o, d, depth == 0u);
+        }
+        // 进入显式实体后，每一段先比较自由程和真实最近交点，碰撞早于边界才改变方向。
+        if (has(F_INTERIOR) && interiors.count > 0u) {
+            let layer = interior_top(interiors);
+            let medium = material_at(layer.medium-1u);
+            let a = medium.mp[5].xyz;
+            let sc = medium.mp[6];
+            if (hit.tri == 0xffffffffu) { break; }
+            var u = vec2<f32>(0.0);
+            if (any(sc.xyz > vec3<f32>(0.0))) { u = rng2(rng_sub(rng_dim(D_MEDIA), 19u)); }
+            let flight = interior_flight(a,sc.xyz,hit.t,u);
+            thr *= flight.weight;
+            if (flight.scatter) {
+                if (depth == last || all(thr == vec3<f32>(0.0))) { break; }
+                o += d * flight.distance_m;
+                d = sample_hg(d,sc.w);
+                // 尚未从内部连接光源，本次仅相函数采样，不参与另一种不存在的 MIS 策略。
+                last_pdf = 0.0; last_surface = vec4<f32>(0.0);
+                specular_bounce = true; straight = false; mirror_path = false; delta_path = false;
+                cone_w += cone_a * flight.distance_m; cone_a += 2.0;
+                if (depth >= P.counts.w) {
+                    let survival = min(0.95,max(thr.r,max(thr.g,thr.b)));
+                    if (survival <= 0.0 || rng1(rng_dim(D_RR)) >= survival) { break; }
+                    thr /= survival;
+                }
+                continue;
+            }
         }
         // Ray tracing off: the camera ray above was the last one traced for this pixel.
         if (depth == 0u) { rays_off = LIVE && P.jitter.z > 0.5; }
@@ -1091,6 +1120,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             rough0 = s.roughness;
         }
         if (depth == 1u && spec_lobe) { spec_t = hit.t; }
+        if (has(F_INTERIOR) && s.optical_id != 0u) {
+            let m = material_at(s.optical_id-1u);
+            let layer = InteriorLayer(s.optical_object,s.optical_id,u32(m.mp[5].w),m.layer.y);
+            let edge = interior_cross(interiors,layer,s.front);
+            if (edge.status != 0u) { break; }
+            let eta = edge.eta_i_over_t;
+            let ct = clamp(-dot(d,s.n),0.0,1.0);
+            let ft = refract(d,s.n,eta);
+            var transmit = true;
+            if (eta != 1.0) {
+                transmit = any(ft != vec3<f32>(0.0)) && rng1(rng_dim(D_BSDF)) >= fresnel_dielectric(ct,1.0/eta);
+            }
+            if (transmit) {
+                if (transmission_left > 0u) { transmission_left--; last++; }
+                interiors = edge.after;
+                if (eta != 1.0) { d = normalize(ft); thr *= eta * eta; }
+            } else { d = reflect(d,s.n); }
+            if ((dot(d,s.ng) < 0.0) != transmit) { break; }
+            o = offset_origin(s.p,select(s.ng,-s.ng,transmit));
+            if (depth == 0u) {
+                glass0 = true; through0 = transmit; spec_lobe = true;
+                split = true; k_spec = vec3<f32>(1.0); rad0 = radiance;
+            }
+            last_pdf = 0.0; last_surface = vec4<f32>(0.0); specular_bounce = true;
+            behind_glass = transmit; bent = interiors.count > 0u;
+            continue;
+        }
         // Emission (one-sided for rect light cards)
         if (any(s.emissive > vec3<f32>(0.0)) && (s.front || !s.card)) {
             var wgt = 1.0;

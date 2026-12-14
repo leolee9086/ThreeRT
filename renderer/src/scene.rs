@@ -17,6 +17,8 @@ pub const MAT_EMITTER_CARD: i32 = 2;
 pub const MAT_UNLIT: i32 = 4;
 /// Thin-walled architectural glass (`desc::Material::thin_walled`).
 pub const MAT_THIN_WALLED: i32 = 8;
+/// 显式光滑介质边界，静态材质使用 mp[5..=6]，与自定义函数互斥。
+pub const MAT_INTERIOR: i32 = 64;
 /// Exposure-compensated display-referred emission / unlit (`!desc::Material::tone_mapped`).
 pub const MAT_NO_TONEMAP: i32 = 16;
 pub const TRI_NO_SHADOW: u32 = 1;
@@ -1420,6 +1422,7 @@ pub fn model_key(uri: &str, functions: &[desc::ModelFunction]) -> String {
 
 pub fn apply_shader(gm: &mut GpuMaterial, sh: &desc::ShaderRef, shaders: &HashMap<String, i32>, tex: &mut dyn FnMut(u32, bool) -> Result<i32>) -> Result<()> {
     let f = *shaders.get(sh.id.as_str()).ok_or_else(|| anyhow!("unknown material function {}", sh.id))?;
+    anyhow::ensure!(gm.tex1[2] & MAT_INTERIOR == 0, "显式介质与材质函数不可共享参数槽");
     gm.tex1[3] = f + 1;
     for (k, v) in sh.params.iter().take(32).enumerate() {
         gm.mp[k / 4][k % 4] = *v;
@@ -2394,6 +2397,21 @@ pub fn gltf_material(gm: Option<gltf::Material>, images: &[gltf::image::Data], k
         out.params[1] = 1.0 - s.glossiness_factor();
         let [r,g,b] = s.specular_factor();
         out.mp[0] = [r,g,b,s.glossiness_factor()];
+    }
+    // 光学边界必须显式声明。现阶段只接无涂层、无纹理的纯介质界面，不猜测原有资产。
+    if let Some(value) = gm.extension_value("RAYWEFT_interior") {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Optical { absorption: [f32; 3], scattering: [f32; 3], g: f32, priority: u16 }
+        let v: Optical = serde_json::from_value(value.clone()).context("RAYWEFT_interior")?;
+        anyhow::ensure!(v.g.abs() < 1.0 && (0..3).all(|i| v.absorption[i] >= 0.0 && v.scattering[i] >= 0.0 && (v.absorption[i]+v.scattering[i]).is_finite()), "介质系数必须非负有限，|g| < 1");
+        anyhow::ensure!(out.layer[0] == 1.0 && out.layer[2] == 0.0 && out.params[0] == 0.0 && out.params[1] == 0.0
+            && out.tex1[2] & (MAT_THIN_WALLED | MAT_UNLIT | 32) == 0 && out.tex0 == [-1;4] && out.uv[2] == 0.0
+            && out.base_color == [1.0;4] && out.emissive == [0.0;4] && out.uv2[3] == 0.0,
+            "RAYWEFT_interior 需要正厚度、无色光滑纯透射边界，颜色用每米吸收系数定义");
+        out.tex1[2] |= MAT_INTERIOR;
+        out.mp[5] = [v.absorption[0],v.absorption[1],v.absorption[2],f32::from(v.priority)];
+        out.mp[6] = [v.scattering[0],v.scattering[1],v.scattering[2],v.g];
     }
     Ok(out)
 }

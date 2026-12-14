@@ -711,6 +711,7 @@ pub const F_IGLASS: u32 = 1 << 29;
 /// frame's vertices from where its instance's record says. Compiled out where no mesh deforms: with the read in every
 /// kernel a scene without one paid for it (a flight over a city: frame GPU +0.6 %, five pairs of five).
 pub const F_DEFORM: u32 = 1 << 30;
+pub const F_INTERIOR: u32 = 1 << 31;
 /// Whether a scene with more such lights has the light tiles (`F_LISTS`): `THREERT_LIGHT_TILES=1|0`, else everywhere
 /// but Android. On Adreno 740 they took OpenStrikeRT's Foundry from 31 to 48 ms a frame (249 x 140, one bounce):
 /// there the lights are resampled as in a scene of fewer, unguided (docs/RUNTIME.md "Android").
@@ -794,6 +795,7 @@ pub fn mirror_possible(m: &crate::scene::GpuMaterial) -> bool {
 /// scene's structure (`instances`: `instance_features`).
 pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures: bool, functions: bool, instances: u32) -> u32 {
     let mut f = instances | environment;
+    if ms.iter().any(|m| m.tex1[2] & crate::scene::MAT_INTERIOR != 0) { f |= F_INTERIOR; }
     if ms.iter().any(|m| m.uv2[3] < 0.0) { f |= F_COVERAGE; }
     if textures {
         f |= F_TEX;

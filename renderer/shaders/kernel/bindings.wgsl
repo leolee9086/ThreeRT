@@ -69,6 +69,8 @@ const MAT_DOUBLE_SIDED: i32 = 1;
 const MAT_EMITTER_CARD: i32 = 2;
 const MAT_UNLIT: i32 = 4;
 const MAT_THIN_WALLED: i32 = 8;
+const MAT_INTERIOR: i32 = 64;
+const F_INTERIOR: u32 = 0x80000000u;
 const MAT_NO_TONEMAP: i32 = 16;
 // Live (real-time) mode: write this frame's 1-spp sample + first-hit distance instead of accumulating.
 override LIVE: bool = false;

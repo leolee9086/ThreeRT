@@ -328,6 +328,7 @@ fn glass_at(h: Hit, d: vec3<f32>, t: f32) -> GlassAt {
     var metal = m.params.x;
     if (tr <= 0.0) { return g; }
     g.tint = m.base_color.rgb;
+    if ((m.tex1.z & MAT_INTERIOR) != 0) { return g; }
     if (has(F_TINT)) { g.tint *= obj_tint(object_of(a)); }
     if (has(F_VCOLOR) && m.uv.w > 0.0) { g.tint *= vcolor(h.tri, h.u, h.v); }
     if (has(F_TEX) && (m.tex0.x >= 0 || m.uv.z > 0.5 || m.tex0.z >= 0 || m.tex0.w >= 0)) {
@@ -480,6 +481,8 @@ fn any_tr(o: vec3<f32>, d: vec3<f32>, tmax: f32, rd: u32) -> f32 {
 // Surface
 
 struct Surface {
+    optical_id: u32,
+    optical_object: u32,
     p: vec3<f32>,
     ng: vec3<f32>,
     n: vec3<f32>,
@@ -797,6 +800,10 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
 
     var s: Surface;
     s.p = p;
+    if (has(F_INTERIOR) && (m.tex1.z & MAT_INTERIOR) != 0) {
+        s.optical_id = mi+1u;
+        s.optical_object = select(object_of(a),h.inst,h.inst!=NO_INST);
+    }
     s.front = front;
     s.card = (m.tex1.z & MAT_EMITTER_CARD) != 0;
     s.thin = false;
