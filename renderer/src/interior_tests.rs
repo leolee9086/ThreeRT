@@ -40,7 +40,8 @@ fn uniform01(p:ptr<function,u32>)->f32 {
     let i=id.x;
     var state:InteriorSet;
     let wall=InteriorLayer(1u,1u,0u,1.5);
-    let water=InteriorLayer(2u,2u,1u,1.333);
+    // 玻璃和水在同一硬件实例中，仍需支持玻璃先退出。
+    let water=InteriorLayer(1u,2u,1u,1.333);
     let ice=InteriorLayer(3u,3u,0u,1.31);
     let a=interior_cross(state,wall,true);
     let b=interior_cross(a.after,water,true);
@@ -50,7 +51,8 @@ fn uniform01(p:ptr<function,u32>)->f32 {
     let h=interior_cross(f.after,water,false);
     out[3u*i]=vec4<f32>(a.eta_i_over_t,c.eta_i_over_t,e.eta_i_over_t,h.eta_i_over_t);
     let bad=interior_cross(c.after,water,true);
-    let miss=interior_cross(state,wall,false);
+    // 实例号相同但介质不符的退出不得误删水层。
+    let miss=interior_cross(c.after,wall,false);
     var full:InteriorSet;
     for(var j=0u;j<INTERIOR_SLOTS;j++){full=interior_cross(full,InteriorLayer(j+10u,2u,1u,1.333),true).after;}
     let overflow=interior_cross(full,wall,true);

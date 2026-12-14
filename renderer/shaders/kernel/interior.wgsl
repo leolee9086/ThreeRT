@@ -65,7 +65,12 @@ fn interior_top(state: InteriorSet) -> InteriorLayer {
 fn interior_cross(state: InteriorSet, layer: InteriorLayer, entering: bool) -> InteriorCrossing {
     var pos = state.count;
     for (var j=0u; j<state.count; j++) {
-        if (state.layers[j].boundary == layer.boundary) { pos=j; break; }
+        // 一个硬件实例可合批多个封闭材质。不能把实例号当成唯一边界，
+        // 也不能只比材质：不同实例可共享同一个介质。直接比较二元组，避免哈希冲突。
+        let active_layer = state.layers[j];
+        if (active_layer.boundary == layer.boundary && active_layer.medium == layer.medium) {
+            pos=j; break;
+        }
     }
     if (entering == (pos < state.count)) { return InteriorCrossing(state,1.0,false,1u); }
     var next = state;
