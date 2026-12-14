@@ -2378,6 +2378,11 @@ pub fn gltf_material(gm: Option<gltf::Material>, images: &[gltf::image::Data], k
         ],
         ..Default::default()
     };
+    // glTF 的 transmission 默认是无厚度薄片。只有 volume 指定正厚度时才进入介质；
+    // 否则单面窗会只发生入射折射，既改变视线，也让路径错误地停留在玻璃内。
+    if out.layer[0] > 0.0 && gm.volume().is_none_or(|v| v.thickness_factor() == 0.0) {
+        out.tex1[2] |= MAT_THIN_WALLED;
+    }
     if let Some(s) = sg {
         out.base_color = s.diffuse_factor();
         out.tex0[0] = tex(s.diffuse_texture().map(|v| v.texture()), true)?;
