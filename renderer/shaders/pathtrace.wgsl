@@ -899,7 +899,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var bent = false;
     // Only glass passed so far (straight through): what lies behind is seen directly, not clamped as indirect.
     var straight = true;
-    let clamp_v = P.misc.x;
+    var clamp_v = P.misc.x;
     // Ray cone (Akenine-Moller et al. 2019) for texture LOD: footprint width at the origin + spread angle.
     var cone_w = 0.0;
     var cone_a = 2.0 * P.cam_pos.w / lod_height();
@@ -928,6 +928,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var ir_l2 = vec3<f32>(0.0);
     var ir_withheld = vec3<f32>(0.0);
     var interiors: InteriorSet;
+    var interior_steps = 0u;
     for (var depth = 0u; depth <= last; depth++) {
         cur_depth = depth;
         var hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
@@ -970,6 +971,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // 进入显式实体后，每一段先比较自由程和真实最近交点，碰撞早于边界才改变方向。
         if (has(F_INTERIOR) && interiors.count > 0u) {
             let layer = interior_top(interiors);
+            // 内部段（包括全反射）用补偿轮盘终止，不能耗尽普通表面的反弹额度。
+            // 逆向辐亮度在入射时乘了 1/n²；用还原后的权重判定生存率，不把折射当吸收。
+            interior_steps++;
+            if (interior_steps > P.counts.w) {
+                let importance = max(thr.x,max(thr.y,thr.z)) * layer.ior * layer.ior;
+                let q_inside = min(importance,0.99);
+                if (q_inside <= 0.0 || rng1(rng_sub(rng_dim(D_RR),interior_steps)) >= q_inside) { break; }
+                thr /= q_inside;
+            }
+            // 不能把轮盘稀有长路径的补偿权重再次裁掉。
+            clamp_v = INF;
             let medium = material_at(layer.medium-1u);
             let a = medium.mp[5].xyz;
             let sc = medium.mp[6];
@@ -979,18 +991,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let flight = interior_flight(a,sc.xyz,hit.t,u);
             thr *= flight.weight;
             if (flight.scatter) {
-                if (depth == last || all(thr == vec3<f32>(0.0))) { break; }
+                if (all(thr == vec3<f32>(0.0))) { break; }
+                last++;
                 o += d * flight.distance_m;
                 d = sample_hg(d,sc.w);
                 // 尚未从内部连接光源，本次仅相函数采样，不参与另一种不存在的 MIS 策略。
                 last_pdf = 0.0; last_surface = vec4<f32>(0.0);
                 specular_bounce = true; straight = false; mirror_path = false; delta_path = false;
                 cone_w += cone_a * flight.distance_m; cone_a += 2.0;
-                if (depth >= P.counts.w) {
-                    let survival = min(0.95,max(thr.r,max(thr.g,thr.b)));
-                    if (survival <= 0.0 || rng1(rng_dim(D_RR)) >= survival) { break; }
-                    thr /= survival;
-                }
                 continue;
             }
         }
@@ -1132,8 +1140,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (eta != 1.0) {
                 transmit = any(ft != vec3<f32>(0.0)) && rng1(rng_dim(D_BSDF)) >= fresnel_dielectric(ct,1.0/eta);
             }
+            // 内部反射与出界都是同一介质游走的一部分；只有从外部进入才扣透射额度。
+            if (interiors.count > 0u) { last++; }
+            else if (transmit && transmission_left > 0u) { transmission_left--; last++; }
             if (transmit) {
-                if (transmission_left > 0u) { transmission_left--; last++; }
                 interiors = edge.after;
                 if (eta != 1.0) { d = normalize(ft); thr *= eta * eta; }
             } else { d = reflect(d,s.n); }
