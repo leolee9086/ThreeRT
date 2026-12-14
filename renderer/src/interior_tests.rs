@@ -249,6 +249,78 @@ fn rnd(s:ptr<function,u32>)->f32 {
         assert!((l - 2. / 3.).abs() < 0.015 && (n - 2.).abs() < 0.05);
     }
 }
+// 独立的工作量探针，不把计数器、回读或诊断上限放进生产着色器。
+// 条件为法向已入射；入射和最终出射的 n² 因子抵消。
+#[test]
+#[ignore = "需要硬件光追设备"]
+fn mesh_walk_tail() {
+    const N: usize = 65536;
+    let lighting = include_str!("../shaders/kernel/bsdf_lighting.wgsl");
+    let start = lighting.find("fn fresnel_dielectric(").unwrap();
+    let fresnel = lighting[start..].split_once("\n}").unwrap().0;
+    let src = [
+        "enable wgpu_ray_query; ",
+        include_str!("../shaders/kernel/interior.wgsl"),
+        fresnel,
+        "\n}\n",
+        include_str!("mesh_walk_tail.wgsl"),
+    ]
+    .concat();
+    let cases = [
+        "匹配 3",
+        "玻璃 0",
+        "玻璃 3",
+        "玻璃 12",
+        "玻璃 12 前向",
+        "玻璃 12 吸收",
+    ];
+    let rows = dispatch_with_mesh(&src, (N * cases.len()) as u32, true);
+    for (case, name) in cases.iter().enumerate() {
+        let mut steps = Vec::with_capacity(N);
+        let mut sums = [0.0f64; 6];
+        let mut invalid = 0;
+        for r in rows.chunks_exact(12).skip(case * N).take(N) {
+            if r[6] != 1.0 || r[7] != 0.0 {
+                if invalid < 3 {
+                    eprintln!("{name} 失败坐标与状态 {:?}", &r[4..8]);
+                }
+                invalid += 1;
+                continue;
+            }
+            assert_eq!(r[0], r[1] + r[2] + r[3] + 1.0 - r[4]);
+            steps.push(r[0] as usize);
+            for (s, &x) in sums.iter_mut().zip(r) {
+                *s += x as f64;
+            }
+        }
+        assert_eq!(invalid, 0, "{name} 未分类或达到诊断上限");
+        // 32 条路径若锁步执行，以最长的一条决定组成本。不是 GPU 实测利用率。
+        let slots: usize = steps
+            .chunks_exact(32)
+            .map(|g| 32 * g.iter().max().unwrap())
+            .sum();
+        let busy = sums[0] / slots as f64;
+        steps.sort_unstable();
+        let pct = [50, 95, 99, 100].map(|p| steps[(N * p).div_ceil(100) - 1]);
+        let [mean, scatter, tir, reflect, rr, energy] = sums.map(|s| s / N as f64);
+        println!(
+            "{name}: 段数 {mean:.3} 分位50/95/99/最大 {pct:?} 散射 {scatter:.3} 全反射 {tir:.3} 反射 {reflect:.3} 轮盘 {rr:.4} 有效槽 {busy:.3} 能量 {energy:.5}"
+        );
+        if case == 0 {
+            assert_eq!(tir + reflect, 0.0);
+        }
+        if case == 1 {
+            assert_eq!(scatter + tir, 0.0);
+            assert!((mean - 1.0 / 0.96).abs() < 0.004);
+        }
+        if case == 5 {
+            assert!(energy > 0. && energy < 1.);
+        } else {
+            assert!((energy - 1.).abs() < 0.02);
+        }
+    }
+}
+
 fn dispatch(src: &str, n: u32) -> Vec<f32> {
     dispatch_with_mesh(src, n, false)
 }
