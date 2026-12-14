@@ -106,8 +106,25 @@ fn cache_entry(k: vec2<u32>, indirect: bool) -> vec4<f32> {
     return vec4<f32>(v.rgb, w);
 }
 
-// 4-tap bilinear lookup projected strictly onto the local surface tangent plane `dot(p_tap - p, ng) == 0`, renormalizing
-// over populated surface neighbours so wall borders and corners never bleed across empty cells or thin partitions.
+// 同法线、同一切平面不意味着两个缓存格连通。仅对已有数据的跨格插值测试短线段。
+// 这里决定能否借用估计值，不计算透光率；透明界面也保守地中止共享。
+// 同格没有独立的位置记录，不能据此保证格内无串色。
+fn cache_tap_visible(p: vec3<f32>, ng: vec3<f32>, tap: vec3<f32>, q: vec3<i32>, inv_cell: f32) -> bool {
+    if (all(q == vec3<i32>(floor(p * inv_cell + ng * CACHE_FACE)))) { return true; }
+    let delta = tap - p;
+    let dist = length(delta);
+    if (dist == 0.0) { return true; }
+    let origin = offset_origin(p, ng);
+    @if(hwrt) {
+        let saved_row = hit_row;
+        let h = trace_opaque(origin, delta / dist, 0.0, dist, 0xffu, true, false);
+        hit_row = saved_row;
+        return h.tri == 0xffffffffu;
+    }
+    @if(!hwrt) { return trace(origin, delta / dist, dist, TRACE_ANY).tri == 0xffffffffu; }
+}
+
+// 剔除不可达邻格后重新归一化，避免将缺失的样本当作黑色能量。
 fn cache_sample_plane_d(p: vec3<f32>, ng: vec3<f32>, lvl: i32, dir_code: u32, indirect: bool) -> vec4<f32> {
     let cell = exp2(f32(lvl));
     let inv_cell = exp2(f32(-lvl));
@@ -144,7 +161,7 @@ fn cache_sample_plane_d(p: vec3<f32>, ng: vec3<f32>, lvl: i32, dir_code: u32, in
         let p_tap = p + (t1 * (d0.x + ox) + t2 * (d0.y + oy)) * cell;
         let q = vec3<i32>(floor(p_tap * inv_cell + face_off));
         let e = cache_entry(cache_key_q(q, lvl, dir_code), indirect);
-        if (e.w > 0.0) {
+        if (e.w > 0.0 && cache_tap_visible(p, ng, p_tap, q, inv_cell)) {
             let conf = select(e.w * (0.03 / CACHE_WARM), clamp(e.w / (CACHE_WARM * 4.0), 0.25, 1.0), e.w >= CACHE_WARM);
             let w = bw * conf;
             rgb_sum += e.rgb * w;
@@ -347,9 +364,11 @@ fn cache_get_stochastic(s: Surface, indirect: bool, cone_w: f32, rd: u32) -> vec
         if (best.w >= CACHE_WARM) { return best; }
     } else {
         let e_tap = cache_entry(cache_key_q(q_tap, use_lvl, dir_code), indirect);
-        if (e_tap.w >= CACHE_WARM) { return e_tap; }
+        if (e_tap.w > 0.0 && cache_tap_visible(s.p, s.ng, p_tap, q_tap, inv_cell)) {
+            if (e_tap.w >= CACHE_WARM) { return e_tap; }
+            if (e_tap.w > best.w) { best = e_tap; }
+        }
         if (best.w >= CACHE_WARM) { return best; }
-        if (e_tap.w > best.w) { best = e_tap; }
     }
     if (use_lvl != lo_lvl + 1) {
         let e_hi = cache_entry(cache_key_lvl(s.p, s.ng, lo_lvl + 1), indirect);
@@ -891,4 +910,3 @@ fn local_target_ph(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, base
     if (lum <= 0.0) { return 0.0; }
     return lum * fast_bsdf_lum(n, ng, v, ls.l, base_lum, rough, metal, spec, li.x.y, false);
 }
-
