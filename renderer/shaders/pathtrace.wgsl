@@ -929,8 +929,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var ir_withheld = vec3<f32>(0.0);
     var interiors: InteriorSet;
     var interior_steps = 0u;
+    var interface_min = 0.0;
     for (var depth = 0u; depth <= last; depth++) {
         cur_depth = depth;
+        // 只在离开界面的首段排除零距自交，散射后的下一段必须重新从零开始。
+        let segment_min = interface_min;
+        interface_min = 0.0;
         var hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
         // 先生成介质事件候选。落在自由程以外的交点不可能改变本段结果。
         var flight_limit = INF;
@@ -990,8 +994,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 hit = c.seen;
             }
-        } else if (has(F_INTERIOR) && interiors.count > 0u) {
-            hit = trace(o,d,flight_limit,TRACE_CLOSEST);
+        } else if (has(F_INTERIOR) && (interiors.count > 0u || segment_min > 0.0)) {
+            // 比自交区间还短的自由程仍是真实碰撞，不能提交反向区间。
+            if (flight_limit > segment_min) {
+                @if(hwrt) { hit = trace_interval(o,d,segment_min,flight_limit,TRACE_CLOSEST); }
+                @if(!hwrt) {
+                    hit = trace(o+d*segment_min,d,flight_limit-segment_min,TRACE_CLOSEST);
+                    if (hit.tri != 0xffffffffu) { hit.t += segment_min; }
+                }
+            }
         } else {
             hit = trace_segment(o, d, depth == 0u);
         }
@@ -1158,7 +1169,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (eta != 1.0) { d = normalize(ft); thr *= eta * eta; }
             } else { d = reflect(d,s.n); }
             if ((dot(d,s.ng) < 0.0) != transmit) { break; }
-            o = offset_origin(s.p,select(s.ng,-s.ng,transmit));
+            o = s.p;
+            interface_min = s.optical_error / max(abs(dot(d,s.ng)),1e-4);
             if (depth == 0u) {
                 glass0 = true; through0 = transmit; spec_lobe = true;
                 split = true; k_spec = vec3<f32>(1.0); rad0 = radiance;

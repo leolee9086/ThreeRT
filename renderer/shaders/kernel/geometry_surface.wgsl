@@ -483,6 +483,7 @@ fn any_tr(o: vec3<f32>, d: vec3<f32>, tmax: f32, rd: u32) -> f32 {
 struct Surface {
     optical_id: u32,
     optical_object: u32,
+    optical_error: f32,
     p: vec3<f32>,
     ng: vec3<f32>,
     n: vec3<f32>,
@@ -803,6 +804,18 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     if (has(F_INTERIOR) && (m.tex1.z & MAT_INTERIOR) != 0) {
         s.optical_id = mi+1u;
         s.optical_object = select(object_of(a),h.inst,h.inst!=NO_INST);
+        // 从重心坐标重建界面，避免远处相机 o + t*d 相消。平移最后加。
+        var q = td.v0 + (td.e1*h.u + td.e2*h.v);
+        if (has(F_INST) && h.inst != NO_INST) {
+            let r = instance_at(h.inst);
+            q = inst_vec(r,q) + vec3<f32>(r.m0.w,r.m1.w,r.m2.w);
+        }
+        s.p = q;
+        // f32 舍入余量：世界坐标逐轴投影到几何法向，另留局部三角形求交误差。
+        // 这是数值估计而非任意实例变换的严格界，不能从实际自由程扣除。
+        let extent = max(abs(e1),abs(e2));
+        let scale = max(extent.x,max(extent.y,extent.z));
+        s.optical_error = (4.0*dot(abs(ng),abs(q)) + 8.0*scale) * 1.1920929e-7;
     }
     s.front = front;
     s.card = (m.tex1.z & MAT_EMITTER_CARD) != 0;
