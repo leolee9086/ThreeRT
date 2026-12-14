@@ -173,11 +173,17 @@ impl Model {
             order.push(node.index());
         }
         let mut prims = vec![];
+        // 在生成切线和跨节点合批之前校验；共享同一网格的实例只验一次。
+        let mut checked = std::collections::HashSet::new();
         for &ni in &order {
             let node = doc.nodes().nth(ni).unwrap();
             let Some(mesh) = node.mesh() else { continue };
+            let first = checked.insert(mesh.index());
+            let mut boundaries = std::collections::BTreeMap::<usize, crate::interior_boundary::Boundary>::new();
             for prim in mesh.primitives() {
+                let optical = first && prim.material().extension_value("RAYWEFT_interior").is_some();
                 if prim.mode() != gltf::mesh::Mode::Triangles {
+                    anyhow::ensure!(!optical, "RAYWEFT_interior 网格 {} 仅支持三角形", mesh.index());
                     continue;
                 }
                 let r = prim.reader(|b| Some(&bufs[b.index()]));
@@ -198,10 +204,18 @@ impl Model {
                     skin,
                     uvs: uvs.clone().unwrap_or_else(|| vec![Vec2::ZERO; n]),
                 };
+                if optical {
+                    let mat = p.material.ok_or_else(|| anyhow!("显式介质缺少材质索引"))?;
+                    boundaries.entry(mat).or_default().add(&p.positions, &p.indices)
+                        .map_err(|e| anyhow!("RAYWEFT_interior 网格 {} 材质 {mat}: {e}", mesh.index()))?;
+                }
                 if uvs.is_some() && p.tangents.is_none() {
                     p.make_tangents();
                 }
                 prims.push(p);
+            }
+            for (mat, boundary) in boundaries {
+                boundary.check().map_err(|e| anyhow!("RAYWEFT_interior 网格 {} 材质 {mat}: {e}", mesh.index()))?;
             }
         }
         let mut names = HashMap::new();
