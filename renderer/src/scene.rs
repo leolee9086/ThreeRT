@@ -1352,8 +1352,10 @@ impl Drop for HostModel {
     fn drop(&mut self) { host_models().lock().unwrap().remove(&self.key); }
 }
 pub fn model_gltf(uri: &str, assets: &Path) -> Result<Arc<skin::Model>> {
-    if assets.as_os_str().is_empty() && let Some(model) = host_models().lock().unwrap().get(uri).and_then(std::sync::Weak::upgrade) {
-        return Ok(model);
+    if assets.as_os_str().is_empty() {
+        if let Some(model) = host_models().lock().unwrap().get(uri).and_then(std::sync::Weak::upgrade) {
+            return Ok(model);
+        }
     }
     let path = crate::files::asset_path(assets, uri);
     cached_gltf(&file_key(&path), || skin::Model::new(import_gltf(&path).with_context(|| format!("asset {uri}"))?))
