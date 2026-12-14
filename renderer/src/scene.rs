@@ -1330,7 +1330,31 @@ pub fn take_prepared(uri: &str, nodes: &Option<Vec<String>>) -> Option<Vec<skin:
     PREPARED.lock().unwrap().as_mut()?.remove(&(uri.to_string(), nodes.clone()))
 }
 
+// 宿主已解析的模型不写临时 GLB；绑定随文档释放，切场景和同名多实例不串用。
+type HostModels = std::sync::Mutex<HashMap<String, std::sync::Weak<skin::Model>>>;
+fn host_models() -> &'static HostModels {
+    static MODELS: std::sync::OnceLock<HostModels> = std::sync::OnceLock::new();
+    MODELS.get_or_init(Default::default)
+}
+pub struct HostModel { key: String, model: Arc<skin::Model> }
+impl HostModel {
+    pub fn register(gltf: skin::Gltf) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let key = format!("threert-host-{}.glb", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let model = Arc::new(skin::Model::new(gltf)?);
+        host_models().lock().unwrap().insert(key.clone(), Arc::downgrade(&model));
+        Ok(Self { key, model })
+    }
+    pub fn uri(&self) -> &str { &self.key }
+    pub fn model(&self) -> &skin::Model { &self.model }
+}
+impl Drop for HostModel {
+    fn drop(&mut self) { host_models().lock().unwrap().remove(&self.key); }
+}
 pub fn model_gltf(uri: &str, assets: &Path) -> Result<Arc<skin::Model>> {
+    if assets.as_os_str().is_empty() && let Some(model) = host_models().lock().unwrap().get(uri).and_then(std::sync::Weak::upgrade) {
+        return Ok(model);
+    }
     let path = crate::files::asset_path(assets, uri);
     cached_gltf(&file_key(&path), || skin::Model::new(import_gltf(&path).with_context(|| format!("asset {uri}"))?))
 }
@@ -2311,7 +2335,10 @@ pub fn gltf_material(gm: Option<gltf::Material>, images: &[gltf::image::Data], k
         texture((k, srgb), true, &mut || pre.clone().map_or_else(|| Ok(Arc::new(to_rgba(&images[src])?)), Ok))
     };
     let pbr = gm.pbr_metallic_roughness();
-    let mr = tex(pbr.metallic_roughness_texture().map(|t| t.texture()), false)?;
+    // 旧 glTF 工作流直接使用 RGB 镜面反射率与线性 gloss alpha，不烘焙或替换输入贴图。
+    let sg = gm.pbr_specular_glossiness();
+    let mr = if let Some(s) = &sg { tex(s.specular_glossiness_texture().map(|v| v.texture()), true)? }
+        else { tex(pbr.metallic_roughness_texture().map(|t| t.texture()), false)? };
     let strength = gm.emissive_strength().unwrap_or(1.0);
     let e = gm.emissive_factor();
     let clearcoat = |k: &str| gm.extension_value("KHR_materials_clearcoat").and_then(|c| c[k].as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
@@ -2321,7 +2348,7 @@ pub fn gltf_material(gm: Option<gltf::Material>, images: &[gltf::image::Data], k
     let unlit = gm.extension_value("KHR_materials_unlit").is_some();
     let base_color = if unlit && e.iter().any(|&c| c > 0.0) { [e[0] * strength, e[1] * strength, e[2] * strength, 1.0] } else { pbr.base_color_factor() };
     let (e, strength) = if unlit { ([0.0; 3], 0.0) } else { (e, strength) };
-    Ok(GpuMaterial {
+    let mut out = GpuMaterial {
         base_color,
         emissive: [e[0] * strength, e[1] * strength, e[2] * strength, 0.0],
         params: [pbr.metallic_factor(), pbr.roughness_factor(), 0.5, gm.normal_texture().map(|n| n.scale()).unwrap_or(1.0)],
@@ -2339,7 +2366,18 @@ pub fn gltf_material(gm: Option<gltf::Material>, images: &[gltf::image::Data], k
             clearcoat("clearcoatRoughnessFactor"),
         ],
         ..Default::default()
-    })
+    };
+    if let Some(s) = sg {
+        out.base_color = s.diffuse_factor();
+        out.tex0[0] = tex(s.diffuse_texture().map(|v| v.texture()), true)?;
+        out.tex0[3] = -1;
+        out.tex1[2] |= 32;
+        out.params[0] = 0.0;
+        out.params[1] = 1.0 - s.glossiness_factor();
+        let [r,g,b] = s.specular_factor();
+        out.mp[0] = [r,g,b,s.glossiness_factor()];
+    }
+    Ok(out)
 }
 
 fn to_rgba(img: &gltf::image::Data) -> Result<image::RgbaImage> {

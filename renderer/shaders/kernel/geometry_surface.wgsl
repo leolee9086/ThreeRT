@@ -474,6 +474,7 @@ struct Surface {
     metallic: f32,
     roughness: f32,
     specular: f32,
+    sg_f0: vec4<f32>,
     emissive: vec3<f32>,
     front: bool,
     card: bool,
@@ -792,9 +793,22 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     var rough = m.params.y;
     var metal = m.params.x;
     var spec = m.params.z;
+    if (!has(F_TEX) && (m.tex1.z & 32) != 0) {
+        s.sg_f0 = vec4<f32>(m.mp[0].rgb, 1.0);
+        spec = dot(m.mp[0].rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) / 0.08;
+    }
     if (has(F_TEX)) {
         if (m.tex0.x >= 0) { base *= srgb_to_linear(tex(m.tex0.x, uv, lod).rgb); }
-        if (fast_b && m.tex0.z >= 0 && m.tex0.z == m.tex0.w) {
+        if ((m.tex1.z & 32) != 0) {
+            var sg = m.mp[0];
+            if (m.tex0.z >= 0) {
+                let q = tex(m.tex0.z, uv, lod);
+                sg *= vec4<f32>(srgb_to_linear(q.rgb), q.a);
+            }
+            rough = 1.0 - sg.a;
+            spec = dot(sg.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) / 0.08;
+            s.sg_f0 = vec4<f32>(sg.rgb, 1.0);
+        } else if (fast_b && m.tex0.z >= 0 && m.tex0.z == m.tex0.w) {
             let rm = tex(m.tex0.z, uv, lod);
             rough *= rm.g;
             metal *= rm.b;

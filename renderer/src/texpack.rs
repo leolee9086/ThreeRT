@@ -11,7 +11,7 @@ pub const GUTTER: u32 = 16;
 pub const MIPS: u32 = 5;
 const ALIGN: u32 = 1 << (MIPS - 1);
 const MAX_PAGE: u32 = 4096;
-const MAX_DIM: u32 = 2048;
+
 
 pub struct Packed {
     pub side: u32,
@@ -42,21 +42,8 @@ pub struct Atlas {
     free_rects: Vec<(u32, u32, u32, u32, u32)>,
 }
 
-/// The size a texture of `width` x `height` has in the pages: at most `MAX_DIM` a side, and a power of two >= 512
-/// gives up 2 x GUTTER texels, so that its padded rect stays a power of two and four 2048s (or sixteen 1024s) fill a
-/// page exactly; anything else keeps its size and is padded.
-pub fn content_size(width: u32, height: u32) -> (u32, u32) {
-    let (w, h) = (width.min(MAX_DIM), height.min(MAX_DIM));
-    let k = (w as f32 / width as f32).min(h as f32 / height as f32);
-    let (mut w, mut h) = (((width as f32 * k) as u32).max(1), ((height as f32 * k) as u32).max(1));
-    if w >= 512 && w.is_power_of_two() {
-        w -= 2 * GUTTER;
-    }
-    if h >= 512 && h.is_power_of_two() {
-        h -= 2 * GUTTER;
-    }
-    (w, h)
-}
+/// 保持输入顶层分辨率。边距由页额外承担，不在内容里扣除。
+pub fn content_size(width: u32, height: u32) -> (u32, u32) { (width, height) }
 
 fn padded_size(content: (u32, u32)) -> (u32, u32) {
     (round_up(content.0 + 2 * GUTTER), round_up(content.1 + 2 * GUTTER))
@@ -317,7 +304,8 @@ pub fn pack(textures: &[Texture]) -> Packed {
     order.sort_by_key(|&i| std::cmp::Reverse((padded[i].1, padded[i].0)));
     let area: u64 = padded.iter().map(|&(w, h)| w as u64 * h as u64).sum();
     let widest = padded.iter().map(|p| p.0.max(p.1)).max().unwrap_or(1);
-    let mut side = widest.next_power_of_two().max(256);
+    // 4096 加边距仍可使用非二次幂页。按 8 个对齐单位向上取整，避免 4K 纹理占用 8K 整页。
+    let mut side = if widest > MAX_PAGE { widest.next_multiple_of(ALIGN * 8) } else { widest.next_power_of_two().max(256) };
     while side < MAX_PAGE && (side as u64 * side as u64) < area {
         side *= 2;
     }
@@ -595,10 +583,10 @@ mod tests {
         assert_eq!(a.places[..3], before[..], "those packed stay where they were");
         // Wider than the pages: a longer side, the places as they were, the rows of the new side.
         let big = a.place(2048, 1024, true, 8).unwrap().1;
-        assert_eq!((a.side, big.size, big.padded), (2048, (2016, 992), (2048, 1024)));
+        assert_eq!((a.side, big.size, big.padded), (4096, (2048, 1024), (2080, 1056)));
         assert_eq!(a.places[..3], before[..]);
         sound("a longer side", &a);
-        assert_eq!(a.info()[0][0], (before[0].x + GUTTER) as f32 / 2048.0);
+        assert_eq!(a.info()[0][0], (before[0].x + GUTTER) as f32 / 4096.0);
         // As many layers as there may be: a full page gets a longer side, not another layer.
         let mut b = pack(&[flat(224, 224)]).atlas;
         assert_eq!((b.side, b.layers()), (256, 1));
@@ -607,7 +595,7 @@ mod tests {
         sound("one layer", &b);
         // The longest side and no layer more: no room.
         let mut c = Atlas { side: MAX_PAGE, places: vec![], shelves: vec![vec![]], ..Default::default() };
-        assert!((0..4).all(|_| c.place(2048, 2048, true, 1).is_some()) && c.place(16, 16, true, 1).is_none());
+        assert!((0..4).all(|_| c.place(MAX_PAGE / 2 - 2 * GUTTER, MAX_PAGE / 2 - 2 * GUTTER, true, 1).is_some()) && c.place(16, 16, true, 1).is_none());
         assert_eq!((c.side, c.layers(), c.places.len()), (MAX_PAGE, 1, 4), "what found no room left nothing");
         // A shelf with room beside its last, but lower than the texture, is not its place.
         let mut d = pack(&[flat(100, 60)]).atlas;

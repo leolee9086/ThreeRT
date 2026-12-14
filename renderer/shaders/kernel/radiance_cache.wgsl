@@ -471,7 +471,7 @@ fn fast_cache_reflectance(s: Surface, nov: f32) -> vec3<f32> {
         let rr = (s.ior - 1.0) / (s.ior + 1.0);
         f0_s = rr * rr;
     }
-    let f0 = mix(vec3<f32>(f0_s), s.base, s.metallic);
+    let f0 = select(mix(vec3<f32>(f0_s), s.base, s.metallic), s.sg_f0.rgb, s.sg_f0.w > 0.0);
     var e_spec = spec_terms(f0, env_brdf_approx(s.roughness, nov), P.misc.z).e;
     let kd = 1.0 - e_spec;
     if (has(F_GLASS) && t > 0.0) { e_spec *= 1.0 - t; }

@@ -200,7 +200,7 @@ fn lobes(s: Surface, nov: f32) -> Lobes {
         f0 = r * r;
         if (s.thin) { f0 = (2.0 * f0) / (1.0 + f0); }
     }
-    l.f0 = mix(vec3<f32>(f0), s.base, s.metallic);
+    l.f0 = select(mix(vec3<f32>(f0), s.base, s.metallic), s.sg_f0.rgb, s.sg_f0.w > 0.0);
     // The specular lobe's grazing reflectance, its multiple-scattering scale (P.misc.z of it) and its directional
     // albedo (`spec_terms`); the diffuse under it gets what the lobe does not reflect toward the view, 1 - E_spec
     // (the specular's missing energy modulates the diffuse: Kulla & Conty 2017, "Microfacet Dielectrics - Diffuse

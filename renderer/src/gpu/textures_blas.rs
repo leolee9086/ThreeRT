@@ -150,8 +150,15 @@ impl Gpu {
         let t = Instant::now();
         let packed = crate::texpack::pack(&scene.textures);
         let tex = self.pages_texture(packed.side, packed.layers.len() as u32);
-        for (z, chain) in packed.layers.iter().enumerate() {
-            for (lvl, img) in chain.iter().enumerate() {
+        let mut pending = 0usize;
+        for (z, chain) in packed.layers.into_iter().enumerate() {
+            for (lvl, img) in chain.into_iter().enumerate() {
+                // 限制待提交的暂存数据，不限制场景总量，也不缩小原图。
+                if pending > 0 && pending + img.as_raw().len() > 128 << 20 {
+                    self.queue.submit([]);
+                    pending = 0;
+                }
+                pending += img.as_raw().len();
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: lvl as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: z as u32 }, aspect: wgpu::TextureAspect::All },
                     img.as_raw(),
