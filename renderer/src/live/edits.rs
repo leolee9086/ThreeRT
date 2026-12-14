@@ -1114,7 +1114,7 @@ impl LiveCore {
             }
             // (More lights than the table has room for: it grows.)
             let l = &self.sc.tables.lights;
-            let need = [(Table::Lights, std::mem::size_of_val(&l[..]) as u64), (Table::LightGroups, crate::light_groups(l).len() as u64 * 16)];
+            let need = [(Table::Lights, std::mem::size_of_val(&self.sc.tables.retained.light_data(l)[..]) as u64), (Table::LightGroups, crate::light_groups(l).len() as u64 * 16)];
             if need.iter().any(|&(t, n)| n > self.sc.up.heap.cap(t)) {
                 let cap = &self.sc.up.heap;
                 let want = need.map(|(t, n)| (t, if n > cap.cap(t) { n * 2 } else { cap.cap(t) }));
@@ -1129,7 +1129,7 @@ impl LiveCore {
         }
         let (q, up, e) = (&self.g.queue, &self.sc.up, &mut self.sc.tables);
         if d.lights && !e.lights.is_empty() {
-            up.put_lights(q, &e.lights);
+            up.put_lights(q, &e.lights, &e.retained);
         }
         if d.objects {
             up.heap.write(q, Table::Objects, 0, bytemuck::cast_slice(&e.objects));
@@ -1237,7 +1237,7 @@ impl LiveCore {
         let colour = crate::sky::sun_illuminance(&sky.atm, dir, lux, cover);
         let e = &mut self.sc.tables;
         if e.set_sun_light(world, id, colour) {
-            self.sc.up.put_lights(&self.g.queue, &e.lights);
+            self.sc.up.put_lights(&self.g.queue, &e.lights, &e.retained);
         }
         let _ = sky.ask.send((dir, lux, cover, self.env.sky.altitude));
         if self.fixed_dt.is_some() {
@@ -1293,7 +1293,7 @@ impl LiveCore {
             d.lights |= e.set_sun_light(world, id, c);
         }
         if d.lights && !e.lights.is_empty() {
-            self.sc.up.put_lights(&self.g.queue, &e.lights);
+            self.sc.up.put_lights(&self.g.queue, &e.lights, &e.retained);
         }
         // (The worker that re-bakes a dynamic sky is this sky's no longer: the next move of the sun starts one.)
         self.env.sky = SkyState { map: (baked.env.width, baked.env.height), altitude, floor, cover, worker: None };

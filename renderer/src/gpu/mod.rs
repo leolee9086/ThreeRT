@@ -619,8 +619,8 @@ pub struct Translucent {
 
 impl Uploaded {
     /// The light table as it is now, and its groups' spheres (lib.rs `light_groups`).
-    pub fn put_lights(&self, q: &wgpu::Queue, lights: &[crate::scene::GpuLight]) {
-        self.heap.write(q, Table::Lights, 0, bytemuck::cast_slice(lights));
+    pub fn put_lights(&self, q: &wgpu::Queue, lights: &[crate::scene::GpuLight],retained:&crate::scene::Retained) {
+        self.heap.write(q, Table::Lights, 0, bytemuck::cast_slice(&retained.light_data(lights)));
         self.heap.write(q, Table::LightGroups, 0, bytemuck::cast_slice(&crate::light_groups(lights)));
     }
 
@@ -1348,10 +1348,11 @@ impl Gpu {
         // records' have the edits' room after them (the procedural objects' records follow the model instances').
         let none = [crate::scene::GpuInstance::default()];
         let spheres = crate::light_groups(&scene.lights);
+        let light_data=scene.retained.light_data(&scene.lights);
         let parts: [(Table, &[u8], usize); Table::COUNT] = [
             (Table::LightTree, bytemuck::cast_slice(light_tree), 0),
             (Table::Materials, bytemuck::cast_slice(&scene.materials), 0),
-            (Table::Lights, bytemuck::cast_slice(&scene.lights), 0),
+            (Table::Lights, bytemuck::cast_slice(&light_data), 0),
             (Table::LightGroups, bytemuck::cast_slice(&spheres), 0),
             (Table::Emitters, bytemuck::cast_slice(emitters), 0),
             (Table::TexInfo, bytemuck::cast_slice(&tex_info[..]), 0),

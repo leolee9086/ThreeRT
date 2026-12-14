@@ -27,6 +27,7 @@ pub mod merged;
 pub mod post;
 pub mod procasset;
 pub mod scene;
+pub mod photometry;
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
 mod jsc_host;
 #[cfg(not(target_arch = "wasm32"))]

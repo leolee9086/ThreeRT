@@ -481,6 +481,7 @@ fn card_size(l: &desc::Light) -> Option<(u32, u32)> {
 fn light_class(l: &desc::Light) -> (u8, bool, bool) {
     match l {
         desc::Light::Directional { cast_shadow, .. } => (0, *cast_shadow, false),
+        desc::Light::Photometric { cast_shadow, .. } => (4, *cast_shadow, false),
         desc::Light::Point { cast_shadow, .. } => (1, *cast_shadow, false),
         desc::Light::Spot { cast_shadow, .. } => (2, *cast_shadow, false),
         desc::Light::Rect { cast_shadow, visible, .. } => (3, *cast_shadow, *visible),

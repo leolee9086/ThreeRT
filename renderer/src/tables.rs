@@ -209,6 +209,7 @@ impl Tables {
         let Some(o) = w.objects.get(&id) else { return };
         let Kind::Light(l) = &o.kind else { return };
         let Some(gl) = scene::gpu_light_shown(l, w.world_matrix(id), o.power, w.shown(id)) else { return };
+        self.retained.set_web(id,l);
         match self.light_index.get(&id) {
             Some(idx) => {
                 // A local light somewhere else, or lit where it was dark: the groups are sorted again
@@ -235,6 +236,7 @@ impl Tables {
     /// The entries of a light that is gone, out of the table (`light_index` and the retained nodes follow).
     fn drop_light(&mut self, id: u32, d: &mut Dirty) {
         let Some(idx) = self.light_index.remove(&id) else { return };
+        self.retained.webs.remove(&id);
         let keep: Vec<usize> = (0..self.lights.len()).filter(|i| !idx.contains(i)).collect();
         if self.retained.light_nodes.len() == self.lights.len() {
             self.retained.light_nodes = keep.iter().map(|&i| self.retained.light_nodes[i]).collect();

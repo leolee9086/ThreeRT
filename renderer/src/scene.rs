@@ -752,6 +752,7 @@ pub struct Retained {
     pub proxies: HashMap<u32, Proxy>,
     /// Object of each `lights` entry, same order (`prepare` sorts both).
     pub light_nodes: Vec<u32>,
+    pub webs: HashMap<u32,crate::photometry::Web>,
     /// Atmosphere sun: its colour comes from the sky bake.
     pub sun: Option<u32>,
     /// Posed skinned models' meshes (`Skinned`: a model's proxy names its own, `MeshKind::Skinned`). One an edit took
@@ -1472,6 +1473,13 @@ pub fn gpu_light(l: &Light, m: Mat4, power: f32) -> Option<GpuLight> {
                 x: [*volumetric_scattering, *specular_scale, 0.0, 0.0],
             }
         }
+        Light::Photometric {color,intensity,radius,range,cast_shadow,..}=>{
+            let right=m.transform_vector3(Vec3::X);
+            let right=(right-dir*right.dot(dir)).normalize();
+            let k=intensity*power;
+            GpuLight{pos:[pos.x,pos.y,pos.z,4.],dir:[dir.x,dir.y,dir.z,*radius],
+                color:[color[0]*k,color[1]*k,color[2]*k,*range],ext:[right.x,right.y,right.z,*cast_shadow as u32 as f32],x:[1.,1.,0.,0.]}
+        }
         Light::Point { color, intensity, radius, range, cast_shadow, volumetric_scattering, specular_scale } => {
             let intensity = intensity * power;
             GpuLight {
@@ -2111,6 +2119,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
             }
             Kind::Light(l) => match (l, gpu_light_shown(l, m, n.power, shown)) {
                 (_, Some(gl)) => {
+                    retained.set_web(*id,l);
                     lights.push(gl);
                     retained.light_nodes.push(*id);
                 }

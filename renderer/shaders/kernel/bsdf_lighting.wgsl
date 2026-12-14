@@ -647,6 +647,85 @@ struct LS { c: vec3<f32>, l: vec3<f32>, sl: vec3<f32>, dist: f32 };
 
 // Point / spot light seen from x: punctual intensity x attenuation (unshadowed), direction to the light centre `l`,
 // and a shadow ray toward a point sampled on the light's sphere (soft shadows).
+// 原始角表位于实际灯列表之后，以 Light 为对齐单位；两种绑定布局共用 light_at。
+fn web_value(base: u32, i: u32) -> f32 {
+    let t = light_at(base + i / 20u);
+    let c = i % 4u;
+    switch ((i % 20u) / 4u) {
+        case 0u: { return t.pos[c]; }
+        case 1u: { return t.dir[c]; }
+        case 2u: { return t.color[c]; }
+        case 3u: { return t.ext[c]; }
+        default: { return t.x[c]; }
+    }
+}
+fn web_interval(base: u32, start: u32, count: u32, a: f32) -> vec2<f32> {
+    if (count == 1u) { return vec2<f32>(0.0); }
+    var lo = 0u;
+    var hi = count - 1u;
+    while (hi > lo + 1u) {
+        let mid = (hi + lo) / 2u;
+        if (web_value(base, start + mid) <= a) { lo = mid; } else { hi = mid; }
+    }
+    let p = web_value(base, start + lo);
+    let q = web_value(base, start + hi);
+    return vec2<f32>(f32(lo), clamp((a-p)/(q-p), 0.0, 1.0));
+}
+fn web_atan(y: f32, x: f32) -> f32 {
+    if (x == 0.0 && y == 0.0) { return 0.0; }
+    return degrees(atan2(y,x));
+}
+fn web_intensity(li: Light, ray: vec3<f32>) -> f32 {
+    let base = u32(li.x.w);
+    let head = light_at(base).pos;
+    let nv = u32(head.y);
+    let nh = u32(head.z);
+    let forward = li.dir.xyz;
+    let right = li.ext.xyz;
+    let up = cross(right,forward);
+    let a = dot(ray,right);
+    let b = dot(ray,up);
+    let z = dot(ray,forward);
+    let h0 = web_value(base,4u+nv);
+    let h1 = web_value(base,3u+nv+nh);
+    let v0 = web_value(base,4u);
+    let v1 = web_value(base,3u+nv);
+    var v = web_atan(length(vec2<f32>(a,b)),z);
+    var h = web_atan(b,a);
+    if (head.x == 1.0) {
+        if (h < 0.0) { h += 360.0; }
+        if (nh == 1u) { h = h0; }
+        else if (h0 == 90.0) {
+            if (h < 90.0) { h = 180.0-h; }
+            if (h > 270.0) { h = 540.0-h; }
+        } else if (h1 <= 180.0) {
+            h = min(h,360.0-h);
+            if (h1 == 90.0) { h = min(h,180.0-h); }
+        }
+    } else {
+        if (z < 0.0) { return 0.0; }
+        if (head.x == 2.0) {
+            h = web_atan(a,length(vec2<f32>(b,z)));
+            v = web_atan(b,z);
+        } else {
+            h = web_atan(a,z);
+            v = web_atan(b,length(vec2<f32>(a,z)));
+        }
+        if (v0 == 0.0) { v = abs(v); }
+        if (h0 == 0.0) { h = abs(h); }
+    }
+    if (v < v0 || v > v1 || h < h0 || h > h1) { return 0.0; }
+    let vi = web_interval(base,4u,nv,v);
+    let hi = web_interval(base,4u+nv,nh,h);
+    let i = 4u+nv+nh+u32(hi.x)*nv+u32(vi.x);
+    let j = i + select(nv,0u,nh == 1u);
+    let intensity = mix(mix(web_value(base,i),web_value(base,i+1u),vi.y),mix(web_value(base,j),web_value(base,j+1u),vi.y),hi.y);
+    if (head.w == 0.0) { return intensity; }
+    let outer = web_value(base, u32(head.w));
+    let inner = web_value(base, u32(head.w)+1u);
+    if (outer == inner) { return select(0.0,intensity,z >= outer); }
+    return intensity * smoothstep(outer,inner,z);
+}
 fn local_light(li: Light, x: vec3<f32>, u: vec2<f32>) -> LS {
     if (u32(li.pos.w) == 3u) {
         // Rect (UE RectLight): uniform point on the rectangle; luminance x area x cos_light / d^2 (Lambertian),
@@ -691,7 +770,9 @@ fn local_light(li: Light, x: vec3<f32>, u: vec2<f32>) -> LS {
         let win = clamp(1.0 - q * q, 0.0, 1.0);
         atten *= win * win;
     }
-    if (u32(li.pos.w) == 2u) {
+    if (u32(li.pos.w) == 4u) {
+        atten *= web_intensity(li,-l);
+    } else if (u32(li.pos.w) == 2u) {
         // The cone: nothing outside its half angle (ext.x its cosine), all of the light inside the inner cone, and
         // between them linear in the cosine of the angle from the axis (ext.y = 1 / the two cosines' difference),
         // squared: the angular attenuation of glTF 2.0 KHR_lights_punctual (its reference code, which is `getAngleAtt`

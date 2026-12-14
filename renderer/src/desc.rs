@@ -32,6 +32,9 @@ pub struct ShaderRef {
 #[derive(Deserialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Light {
+    /// Validated host photometry. Its full frame (including roll) comes from the object transform.
+    #[serde(skip)]
+    Photometric {color:Vec3, intensity:f32, radius:f32, range:f32, cast_shadow:bool, web:crate::photometry::Web},
     #[serde(rename_all = "camelCase")]
     Directional { color: Vec3, cast_shadow: bool, intensity: f32, angular_diameter: f32, #[serde(default = "one")] volumetric_scattering: f32, #[serde(default = "one")] specular_scale: f32 },
     #[serde(rename_all = "camelCase")]
