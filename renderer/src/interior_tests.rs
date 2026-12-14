@@ -102,7 +102,157 @@ fn uniform01(p:ptr<function,u32>)->f32 {
     }
     assert!(sums[1][2] > sums[0][2]);
 }
+
+// 显式三角形 BLAS/TLAS，实例编号来自求交结果，不用解析盒子决定散射或逃逸。
+fn unit_cube(g: &crate::gpu::Gpu) -> wgpu::Tlas {
+    use wgpu::util::DeviceExt;
+    use wgpu::*;
+    assert!(g.hwrt);
+    let d = &g.device;
+    let mut points = Vec::<[f32; 3]>::new();
+    for axis in 0..3 {
+        for side in [0., 1.] {
+            for [u, v] in [[0., 0.], [1., 0.], [1., 1.], [1., 1.], [0., 1.], [0., 0.]] {
+                let mut p = [side, u, v];
+                if side == 0. {
+                    p.swap(1, 2);
+                }
+                p.rotate_right(axis);
+                points.push(p);
+            }
+        }
+    }
+    let vertices = d.create_buffer_init(&util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&points),
+        usage: BufferUsages::BLAS_INPUT,
+    });
+    let size = BlasTriangleGeometrySizeDescriptor {
+        vertex_format: VertexFormat::Float32x3,
+        vertex_count: 36,
+        index_format: None,
+        index_count: None,
+        flags: AccelerationStructureGeometryFlags::OPAQUE,
+    };
+    let flags = AccelerationStructureFlags::PREFER_FAST_TRACE;
+    let update_mode = AccelerationStructureUpdateMode::Build;
+    let blas = d.create_blas(
+        &CreateBlasDescriptor {
+            label: None,
+            flags,
+            update_mode,
+        },
+        BlasGeometrySizeDescriptors::Triangles {
+            descriptors: vec![size.clone()],
+        },
+    );
+    let geom = BlasTriangleGeometry {
+        size: &size,
+        vertex_buffer: &vertices,
+        first_vertex: 0,
+        vertex_stride: 12,
+        index_buffer: None,
+        first_index: None,
+        transform_buffer: None,
+        transform_buffer_offset: None,
+    };
+    let entry = BlasBuildEntry {
+        blas: &blas,
+        geometry: BlasGeometries::TriangleGeometries(vec![geom]),
+    };
+    let mut top = d.create_tlas(&CreateTlasDescriptor {
+        label: None,
+        flags,
+        update_mode,
+        max_instances: 1,
+    });
+    top[0] = Some(TlasInstance::new(
+        &blas,
+        [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
+        17,
+        255,
+    ));
+    let mut enc = d.create_command_encoder(&Default::default());
+    enc.build_acceleration_structures([&entry].into_iter(), [&top].into_iter());
+    g.queue.submit([enc.finish()]);
+    top
+}
+
+#[test]
+#[ignore = "需要硬件光追设备"]
+fn triangle_mesh_walk() {
+    let src = concat!(
+        "enable wgpu_ray_query; ",
+        include_str!("../shaders/kernel/interior.wgsl"),
+        r#"
+@group(0) @binding(0) var<storage,read_write> out:array<vec4<f32>>;
+@group(0) @binding(1) var acc:acceleration_structure;
+fn rnd(s:ptr<function,u32>)->f32 {
+    *s=(*s)*747796405u+2891336453u;
+    let v=(((*s)>>(((*s)>>28u)+4u))^(*s))*277803737u;
+    return (f32(((v>>22u)^v)>>9u)+0.5)/8388608.0;
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3<u32>){
+    let i=id.x;var seed=i+3271u;
+    let x=rnd(&seed);let y=rnd(&seed);
+    var p=vec3<f32>(x,y,0.0);
+    let mu=sqrt(rnd(&seed));let phi=6.28318530718*rnd(&seed);
+    var d=vec3<f32>(sqrt(1.-mu*mu)*vec2<f32>(cos(phi),sin(phi)),mu);
+    let asym=select(0.,0.7,(i&1u)==1u);
+    var state:InteriorSet;
+    state=interior_cross(state,InteriorLayer(17u,1u,1u,1.),true).after;
+    var length_m=0.;var collisions=0u;
+    for(var step=0u;step<128u;step++){
+        var rq:ray_query;
+        rayQueryInitialize(&rq,acc,RayDesc(1u,255u,select(0.,1e-7,step==0u),4.,p,d));
+        rayQueryProceed(&rq);
+        let hit=rayQueryGetCommittedIntersection(&rq);
+        if(hit.kind==0u){break;}
+        let u=rnd(&seed);let v=rnd(&seed);
+        let f=interior_flight(vec3<f32>(0.),vec3<f32>(3.),hit.t,vec2<f32>(u,v));
+        p+=d*f.distance_m;length_m+=f.distance_m;
+        if(!f.scatter){
+            let exit=interior_cross(state,InteriorLayer(hit.instance_custom_data,1u,1u,1.),false);
+            if(exit.status==0u && exit.after.count==0u){
+                out[3u*i]=vec4<f32>(p,1.);
+                out[3u*i+1u]=vec4<f32>(length_m,f32(collisions),f.weight.xy);
+            }
+            return;
+        }
+        collisions++;
+        let ct=interior_hg_cos(asym,rnd(&seed));let az=6.28318530718*rnd(&seed);
+        let axis=select(vec3<f32>(0,0,1),vec3<f32>(1,0,0),abs(d.z)>0.9);
+        let a=normalize(cross(axis,d));
+        d=normalize(d*ct+sqrt(max(0.,1.-ct*ct))*(a*cos(az)+cross(d,a)*sin(az)));
+    }
+}
+"#
+    );
+    let rows = dispatch_with_mesh(src, 131072, true);
+    let mut stats = [[0f64; 2]; 2];
+    let mut lost = 0;
+    for (i, r) in rows.chunks_exact(12).enumerate() {
+        if r[3] != 1. {
+            lost += 1;
+            continue;
+        }
+        let dist = r[..3].iter().map(|x| (x - 0.5).abs()).fold(0f32, f32::max);
+        assert!((dist - 0.5).abs() < 2e-5);
+        for j in 0..2 {
+            stats[i % 2][j] += r[4 + j] as f64 / 65536.;
+        }
+    }
+    println!("三角网格平均路程和碰撞次数 {stats:?}，未闭合路径 {lost}");
+    assert_eq!(lost, 0);
+    // 立方体六面等价；单面均匀余弦入射的平均弦长仍为 4V/S。
+    for [l, n] in stats {
+        assert!((l - 2. / 3.).abs() < 0.015 && (n - 2.).abs() < 0.05);
+    }
+}
 fn dispatch(src: &str, n: u32) -> Vec<f32> {
+    dispatch_with_mesh(src, n, false)
+}
+fn dispatch_with_mesh(src: &str, n: u32, mesh: bool) -> Vec<f32> {
     let g = crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()).unwrap();
     let d = &g.device;
     let buf = d.create_buffer(&wgpu::BufferDescriptor {
@@ -129,13 +279,21 @@ fn dispatch(src: &str, n: u32) -> Vec<f32> {
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let top = mesh.then(|| unit_cube(&g));
+    let mut entries = vec![wgpu::BindGroupEntry {
+        binding: 0,
+        resource: buf.as_entire_binding(),
+    }];
+    if let Some(t) = &top {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 1,
+            resource: t.as_binding(),
+        });
+    }
     let bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: buf.as_entire_binding(),
-        }],
+        entries: &entries,
     });
     let mut enc = d.create_command_encoder(&Default::default());
     {
