@@ -16,6 +16,8 @@ pub mod desc;
 pub mod files;
 pub mod gpu;
 pub mod heap;
+#[cfg(test)]
+mod interior_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "assets")]
 pub mod assets;

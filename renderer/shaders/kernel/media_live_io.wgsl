@@ -412,12 +412,7 @@ fn media_march(o: vec3<f32>, d: vec3<f32>, tmax: f32, camera: bool, rd: u32) -> 
 // A direction scattered from `d` by the Henyey-Greenstein phase function (its pdf: hg_phase(g, dot(d, result))).
 fn sample_hg(d: vec3<f32>, g: f32) -> vec3<f32> {
     let r = rng2(rng_dim(D_PHASE));
-    let u = r.x;
-    var ct = 1.0 - 2.0 * u;
-    if (abs(g) > 1e-3) {
-        let q = (1.0 - g * g) / (1.0 - g + 2.0 * g * u);
-        ct = (1.0 + g * g - q * q) / (2.0 * g);
-    }
+    let ct = interior_hg_cos(g, r.x);
     let st = sqrt(max(0.0, 1.0 - ct * ct));
     let phi = 2.0 * PI * r.y;
     return basis(d) * vec3<f32>(st * cos(phi), st * sin(phi), ct);
@@ -984,4 +979,3 @@ fn oct_enc(n: vec3<f32>) -> u32 {
     let q = select(p, (1.0 - abs(p.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0)), n.z < 0.0);
     return pack2x16snorm(q);
 }
-

@@ -12,6 +12,7 @@ pub(super) const KERNEL_MAIN_SOURCE: &str = concat!(
     include_str!("../../shaders/kernel/bindings.wgsl"),
     include_str!("../../shaders/kernel/geometry_surface.wgsl"),
     include_str!("../../shaders/kernel/bsdf_lighting.wgsl"),
+    include_str!("../../shaders/kernel/interior.wgsl"),
     include_str!("../../shaders/kernel/media_live_io.wgsl"),
     include_str!("../../shaders/kernel/radiance_cache.wgsl"),
     include_str!("../../shaders/kernel/reservoirs_passes.wgsl"),
