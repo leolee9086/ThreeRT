@@ -6,13 +6,16 @@
 @if(hwrt) @group(0) @binding(19) var acc: acceleration_structure;
 
 @if(hwrt) fn trace(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mode: u32) -> Hit {
+    return trace_interval(o, d, 0.0, tmax_in, mode);
+}
+@if(hwrt) fn trace_interval(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32, mode: u32) -> Hit {
     // Ray tracing off (pathtrace.wgsl `rays_off`): past the camera ray, every ray misses.
     if (rays_off) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u); }
     let mask = select(0xffu, 1u, mode == TRACE_SHADOW);
     let any = mode != TRACE_CLOSEST;
     // (A scene without cutouts: one query. A feature bit: the kernel has this or what follows, not both. Glass among an
     // instance's other sections is stepped through as a cutout is: `passes`.)
-    if (!has(F_MASKED) && !has(F_IGLASS)) { return trace_opaque(o, d, tmax_in, mask, any, false); }
+    if (!has(F_MASKED) && !has(F_IGLASS)) { return trace_opaque(o, d, tmin, tmax_in, mask, any, false); }
     // Whether a cutout stops this ray as any triangle does: A_CUTOUT_PATHS (pathtrace.wgsl `cutouts_opaque`).
     @if(!cutout_lite) let solid = cutouts_opaque();
     @if(cutout_lite) let solid = cutouts_opaque() || any;
@@ -24,7 +27,7 @@
     // pixels and with the same rays stepped in order in all but 0.2 %, their mean within 1e-5.)
     @if(!cutout_lite) if (mode == TRACE_ANY_OPAQUE && !solid && has(F_MASKED)) {
         map_hole = false;
-        let h = trace_opaque(o, d, tmax_in, mask, true, true);
+        let h = trace_opaque(o, d, tmin, tmax_in, mask, true, true);
         if (h.tri == 0xffffffffu && map_hole) { shadow_hole = true; }
         return h;
     }
@@ -62,7 +65,7 @@
     var t0 = 0.0;
     var hole = false;
     for (var k = 0u; k < steps + u32(any); k++) {
-        let h = trace_opaque(o + d * t0, d, tmax_in - t0, mask, first, false);
+        let h = trace_opaque(o + d * t0, d, max(tmin - t0, 0.0), tmax_in - t0, mask, first, false);
         if (h.tri == 0xffffffffu) {
             // (A shadow ray comes here in order only past a cutout that let it through, `shadow_hole`, or past glass.)
             if (any && !first && hole) { shadow_hole = true; }
@@ -87,12 +90,12 @@
 // it and passed where the map says a hole (`map_hole`): a section without maps is flagged opaque and stops the ray,
 // as every cutout stopped such a ray before there were maps.
 @if(hwrt) var<private> map_hole: bool;
-@if(hwrt) fn trace_opaque(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mask: u32, any: bool, by_maps: bool) -> Hit {
+@if(hwrt) fn trace_opaque(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32, mask: u32, any: bool, by_maps: bool) -> Hit {
     hit_row = NO_ROW;
     @if(strict) if (ray_bad(o, d, tmax_in)) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u); }
     var rq: ray_query;
     let flags = select(RAY_FLAG_FORCE_OPAQUE, RAY_FLAG_NONE, by_maps) | select(RAY_FLAG_NONE, RAY_FLAG_TERMINATE_ON_FIRST_HIT, any);
-    rayQueryInitialize(&rq, acc, RayDesc(flags, mask, 0.0, tmax_in, o, d));
+    rayQueryInitialize(&rq, acc, RayDesc(flags, mask, tmin, tmax_in, o, d));
     var pg = GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0));
     var pprim = 0u;
     if (!has(F_PROC) && !(has(F_MASKED) && by_maps)) {
@@ -116,7 +119,7 @@
             if (c.kind != RAY_QUERY_INTERSECTION_AABB) { continue; }
             let cur = rayQueryGetCommittedIntersection(&rq);
             let tmax = select(tmax_in, cur.t, cur.kind != RAY_QUERY_INTERSECTION_NONE);
-            let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), 0.0, tmax);
+            let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), tmin, tmax);
             // (naga: the hit distance as its own value, not `g.t`, which it scopes wrongly for the ray-query statement.)
             let gt = g.t;
             if (gt >= 0.0) {

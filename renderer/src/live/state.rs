@@ -43,6 +43,7 @@ impl ExposureSettings {
 pub(super) struct ViewState {
     /// The scene's camera: where a view starts, and its lens (a view moved by its host keeps the lens).
     pub(super) camera: Camera,
+    near: f32,
     /// The camera's depth of field (UE: off unless it sets a focus distance): a post pass.
     pub(super) dof: Option<crate::desc::Dof>,
     /// The exposure a view starts at (auto exposure takes over from the first frame), and its settings.
@@ -57,6 +58,7 @@ impl ViewState {
     /// From the scene's camera (a build's, or `scene::camera_data` of the world's) and the preset.
     pub(super) fn new(c: &scene::CameraData, preset: Arc<crate::desc::Preset>) -> ViewState {
         ViewState {
+            near: c.near,
             camera: Camera { pos: c.position, fwd: c.forward, up: c.up, right: c.right, tan_half_fov: c.tan_half_fov },
             dof: c.dof.clone(),
             exposure: c.exposure.start(),
@@ -79,6 +81,7 @@ impl ViewState {
 
     /// The kernel's parameters that are the view's (`gpu::Params::set_preset`, as a build writes them).
     pub(super) fn write(&self, p: &mut gpu::Params) {
+        p.camera_clip[0] = self.near;
         p.set_preset(&self.preset.native, &self.exposure_desc);
     }
 }

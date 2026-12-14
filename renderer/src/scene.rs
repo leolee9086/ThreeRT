@@ -558,6 +558,7 @@ pub struct CameraData {
     pub up: Vec3,
     pub right: Vec3,
     pub tan_half_fov: f32,
+    pub near: f32,
     pub exposure: desc::Exposure,
     pub dof: Option<desc::Dof>,
 }
@@ -2312,6 +2313,7 @@ pub fn camera_data(m: Mat4, c: &desc::Camera) -> CameraData {
         up: right.cross(fwd),
         right,
         tan_half_fov: (c.fov.to_radians() * 0.5).tan(),
+        near: c.near.max(0.0),
         exposure: c.exposure.clone(),
         dof: c.dof.clone(),
     }

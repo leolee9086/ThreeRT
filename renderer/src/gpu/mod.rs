@@ -239,6 +239,7 @@ pub struct Params {
     /// 矩形窗洞：中心与混合概率、两条正交半轴及长度的倒数平方。
     pub aperture: [[f32; 4]; 3],
     pub film_window: [u32; 4],
+    pub camera_clip: [f32; 4],
 }
 
 /// A vertex's bytes (`indexed::Vertex`): the stride the acceleration structures read positions by.

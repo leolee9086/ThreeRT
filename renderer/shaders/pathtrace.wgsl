@@ -221,6 +221,19 @@ fn first_motion(hit: Hit, p: vec3<f32>) -> vec4<f32> {
 
 // A pixel's camera ray. `cam`: its random numbers (the jitter offline, the lens).
 struct CamRay { o: vec3<f32>, d: vec3<f32> };
+// 近面在相机空间为平面，不是以针孔为中心的球。保持命中距离以镜头为原点。
+fn camera_tmin(d: vec3<f32>) -> f32 {
+    return P.camera_clip.x / max(dot(d, P.cam_fwd.xyz), 1e-8);
+}
+fn trace_segment(o: vec3<f32>, d: vec3<f32>, primary: bool) -> Hit {
+    let start = select(0.0, camera_tmin(d), primary);
+    @if(hwrt) { return trace_interval(o, d, start, INF, TRACE_CLOSEST); }
+    @if(!hwrt) {
+        var h = trace(o + start * d, d, INF, TRACE_CLOSEST);
+        if (h.tri != 0xffffffffu) { h.t += start; }
+        return h;
+    }
+}
 fn camera_ray(gid: vec2<u32>, cam: vec4<f32>) -> CamRay {
     let w = P.size.x;
     let h = P.size.y;
@@ -433,7 +446,7 @@ fn first_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
     mirror_path = false;
     let pix = gid.y * w + gid.x;
     let cr = camera_ray(gid.xy, rng4(rng_dim(D_CAMERA)));
-    let hit = trace(cr.o, cr.d, INF, TRACE_CLOSEST);
+    let hit = trace_segment(cr.o, cr.d, true);
     // Through mirrors to the surface the pixel shows (`follow_mirrors`). Not with ray tracing off.
     let can_chain = has(F_MIRROR) || (has(F_GLASS) && approx(A_PATH_REG));
     let longest = select(min(MIRROR_CHAIN, max(P.counts.z, 1u) - 1u), 0u, !can_chain || P.jitter.z > 0.5 || first_len() < (2u + CHAIN_VECS) * w * h);
@@ -619,7 +632,7 @@ fn guides(
     var need_trace = !(coh_sky && !sentinel_wg);
     if (need_trace && coh_tri1 && !sentinel_wg) {
         let th = ray_tri_hit(cr.o, cr.d, tri0, inst0, part0);
-        var tri_ok = th.tri != 0xffffffffu;
+        var tri_ok = th.tri != 0xffffffffu && th.t >= camera_tmin(cr.d);
         if (tri_ok && has(F_MASKED) && has(F_INST) && inst0 != NO_INST) {
             if ((row_word(instance_at(inst0).info.w, part0, 0u) & ROW_CUTOUT) != 0u) {
                 tri_ok = alpha_pass(tri0, inst0, part0, th.u, th.v, th.t);
@@ -632,7 +645,7 @@ fn guides(
     }
     // Single primary `trace` call site: avoids duplicating inlined `ray_query` state registers across branches on Metal.
     if (need_trace) {
-        hit = trace(cr.o, cr.d, INF, TRACE_CLOSEST);
+        hit = trace_segment(cr.o, cr.d, true);
     }
     let same_prim1 = coh_tri1 && hit.tri == tri0 && hit.inst == inst0 && hit.part == part0;
     var o = cr.o;
@@ -950,7 +963,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 hit = c.seen;
             }
         } else {
-            hit = trace(o, d, INF, TRACE_CLOSEST);
+            hit = trace_segment(o, d, depth == 0u);
         }
         // Ray tracing off: the camera ray above was the last one traced for this pixel.
         if (depth == 0u) { rays_off = LIVE && P.jitter.z > 0.5; }

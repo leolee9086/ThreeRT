@@ -764,6 +764,7 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
         live_len: [0; 4],
         aperture: [[0.0; 4]; 3],
         film_window: [0;4],
+        camera_clip: [cam.near, 0.0, 0.0, 0.0],
     };
     let mut params = params;
     params.set_preset(&sc.preset.native, &cam.exposure);
