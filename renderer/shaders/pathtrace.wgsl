@@ -931,7 +931,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var interior_steps = 0u;
     var null_interface = false;
     var interface_min = 0.0;
+    var source_face = vec2<u32>(0xffffffffu);
     for (var depth = 0u; depth <= last; depth++) {
+        var contact_key = vec2<u32>(0u);
         cur_depth = depth;
         // 只在离开界面的首段排除零距自交，散射后的下一段必须重新从零开始。
         let segment_min = interface_min;
@@ -1001,8 +1003,68 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         } else if (has(F_INTERIOR) && (interiors.count > 0u || segment_min > 0.0)) {
             // 比自交区间还短的自由程仍是真实碰撞，不能提交反向区间。
+            @if(hwrt) {
+                if (segment_min == 0.0 || has(F_MASKED) || has(F_IGLASS) || has(F_PROC) || rays_off) {
+                    hit = trace_interval(o,d,segment_min,flight_limit,TRACE_CLOSEST);
+                } else {
+                    // 同距候选不能提前确认，否则硬件可能剔除另一个接触面。
+                    var rq: ray_query;
+                    hit_row = NO_ROW;
+                    rayQueryInitialize(&rq,acc,RayDesc(RAY_FLAG_FORCE_NO_OPAQUE,0xffu,0.0,flight_limit,o,d));
+                    while (rayQueryProceed(&rq)) {
+                        let cand = rayQueryGetCandidateIntersection(&rq);
+                        if (cand.kind != RAY_QUERY_INTERSECTION_TRIANGLE) { continue; }
+                        let inst = cand.instance_custom_data;
+                        let ti = hit_tri(inst,cand.geometry_index,cand.primitive_index);
+                        if (inst == source_face.x && ti == source_face.y) { continue; }
+                        // 只提交严格更远的候选作为硬件上界，最近距离的并列事件仍可遍历。
+                        if (cand.t > hit.t) {
+                            rayQueryConfirmIntersection(&rq);
+                            continue;
+                        }
+                        let hnear = Hit(cand.t,ti,cand.barycentrics.x,cand.barycentrics.y,inst,cand.geometry_index);
+                        if (cand.t <= segment_min) {
+                            let face = optical_candidate(hnear,d);
+                            if (face.optical_id != 0u) {
+                                var inside = false;
+                                for (var j=0u; j<interiors.count; j++) {
+                                    let entry = interiors.layers[j];
+                                    if (entry.boundary == face.optical_object && entry.medium == face.optical_id) { inside = true; break; }
+                                }
+                                if (face.front == inside) { continue; }
+                            }
+                        }
+                        if (cand.t < hit.t) {
+                            hit = hnear;
+                            contact_key.y = 0u;
+                            // 固定出图对照：只有排除了接触候选，才能提交当前最近面。
+                            if (P.interior_contact.x == 2u) {
+                                rayQueryConfirmIntersection(&rq);
+                            } else if (P.interior_contact.x == 1u && inst < P.interior_contact.z) {
+                                let origin = P.word_first[1].y + P.interior_contact.y;
+                                let base = words[origin+inst];
+                                let local_tri = ti - instance_at(inst).info.x;
+                                if (base != 0u && (words[origin+base+(local_tri>>5u)] & (1u<<(local_tri&31u))) != 0u) {
+                                    rayQueryConfirmIntersection(&rq);
+                                }
+                            }
+                        } else if (inst != hit.inst || ti != hit.tri) {
+                            // 合批后同一实例中也可有两个独立介质；共边同材质不能重复提交。
+                            let a_face = optical_candidate(hit,d);
+                            let b_face = optical_candidate(hnear,d);
+                            if (a_face.optical_id == 0u || b_face.optical_id == 0u) { continue; }
+                            if (inst == hit.inst && a_face.optical_id == b_face.optical_id) { continue; }
+                            if (a_face.front == b_face.front || dot(a_face.ng,b_face.ng) < 0.999999) { continue; }
+                            contact_key = vec2<u32>(inst,b_face.optical_id);
+                            if (a_face.front) {
+                                contact_key = vec2<u32>(hit.inst,a_face.optical_id);
+                                hit = hnear;
+                            }
+                        }
+                    }
+                }
+            }
             if (flight_limit > segment_min) {
-                @if(hwrt) { hit = trace_interval(o,d,segment_min,flight_limit,TRACE_CLOSEST); }
                 @if(!hwrt) {
                     hit = trace(o+d*segment_min,d,flight_limit-segment_min,TRACE_CLOSEST);
                     if (hit.tri != 0xffffffffu) { hit.t += segment_min; }
@@ -1157,8 +1219,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (has(F_INTERIOR) && s.optical_id != 0u) {
             let m = material_at(s.optical_id-1u);
             let layer = InteriorLayer(s.optical_object,s.optical_id,u32(m.mp[5].w),m.layer.y);
-            let edge = interior_cross(interiors,layer,s.front);
+            var edge = interior_cross(interiors,layer,s.front);
             if (edge.status != 0u) { break; }
+            if (contact_key.y != 0u) {
+                // 同距反向共面界面：同时离开 A、进入 B，只在最终两侧做一次光学采样。
+                let m2 = material_at(contact_key.y-1u);
+                let into = InteriorLayer(contact_key.x,contact_key.y,u32(m2.mp[5].w),m2.layer.y);
+                let joined = interior_cross(edge.after,into,true);
+                if (joined.status != 0u) { break; }
+                edge.after = joined.after;
+                edge.eta_i_over_t = interior_top(interiors).ior / interior_top(joined.after).ior;
+            }
             let eta = edge.eta_i_over_t;
             let ct = clamp(-dot(d,s.n),0.0,1.0);
             let ft = refract(d,s.n,eta);
@@ -1176,6 +1247,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             } else { d = reflect(d,s.n); }
             if ((dot(d,s.ng) < 0.0) != transmit) { break; }
             o = s.p;
+            source_face = vec2<u32>(hit.inst,hit.tri);
             interface_min = s.optical_error / max(abs(dot(d,s.ng)),1e-4);
             if (depth == 0u) {
                 glass0 = true; through0 = transmit; spec_lobe = true;

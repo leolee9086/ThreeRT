@@ -758,6 +758,18 @@ fn emission(m: Material, uv: vec2<f32>, lod: f32) -> vec3<f32> {
     return em;
 }
 
+// 候选阶段只需介质身份与几何朝向，避免访问完整表面的纹理、切线和着色模型。
+struct OpticalCandidate { optical_id: u32, optical_object: u32, front: bool, ng: vec3<f32> }
+@if(hwrt) fn optical_candidate(h: Hit,d: vec3<f32>) -> OpticalCandidate {
+    let r = instance_at(h.inst);
+    let mi = row_word(r.info.w,h.part,0u) & ROW_MATERIAL;
+    let optical = (material_at(mi).tex1.z & MAT_INTERIOR) != 0;
+    let td = tri_data(h.tri,h.inst,h.part);
+    let n = normalize(cross(inst_vec(r,td.e1),inst_vec(r,td.e2))) * inst_sign(r);
+    let front = dot(n,d) < 0.0;
+    return OpticalCandidate(select(0u,mi+1u,optical),h.inst,front,select(-n,n,front));
+}
+
 // `width` = ray-cone footprint (m) at the hit, for texture LOD.
 fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     if (is_proc(h)) { return surface_proc(o, d, h, width); }

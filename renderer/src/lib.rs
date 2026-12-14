@@ -17,6 +17,7 @@ pub mod files;
 pub mod gpu;
 pub mod heap;
 mod interior_boundary;
+mod interior_contact;
 #[cfg(test)]
 mod interior_tests;
 #[cfg(not(target_arch = "wasm32"))]
@@ -616,6 +617,12 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
     let maps = cutout::maps(sc);
     (sc.cutout_maps, sc.cutout_runs) = (maps.words, maps.runs);
     timings.push(("cutout_maps_ms".into(), tc.elapsed().as_secs_f64() * 1000.0));
+    let contact_first = sc.cutout_maps.len();
+    let contact_mode = match std::env::var("THREERT_STATIC_CONTACT_PROBE").as_deref() {
+        Ok("1") if hwrt => interior_contact::diagnose(sc,timings,false),
+        Ok("bitmap") if hwrt => interior_contact::diagnose(sc,timings,true),
+        _ => 0,
+    };
 
     // The light list (an emitter's weight = area x luminance of the emissive factor x object power): an instance at a
     // time, those of its triangles that emit: a run of the list an instance, its first in its record, its triangles'
@@ -768,6 +775,7 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
         aperture: [[0.0; 4]; 3],
         film_window: [0;4],
         camera_clip: [cam.near, 0.0, 0.0, 0.0],
+        interior_contact: [0, contact_first as u32, sc.instances.len() as u32, u32::from(contact_mode)],
     };
     let mut params = params;
     params.set_preset(&sc.preset.native, &cam.exposure);

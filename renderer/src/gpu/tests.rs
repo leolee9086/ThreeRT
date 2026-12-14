@@ -182,6 +182,24 @@ fn naga_valid(src: &str) {
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&m).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
 }
 
+// 通过 Naga 实际解析的字段偏移检查 CPU 和两个遍历变体的尾部布局。
+#[test]
+fn interior_contact_uniform_abi() {
+    use std::mem::{offset_of, size_of};
+    for hwrt in [false, true] {
+        let v = KernelVariant::new(hwrt, KernelSwitches::default(), F_INTERIOR);
+        let src = kernel_wgsl(&kernel_template(), &v);
+        let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        let (_, ty) = m.types.iter().find(|(_, t)| t.name.as_deref() == Some("Params")).unwrap();
+        let naga::TypeInner::Struct { members, span } = &ty.inner else { panic!("Params") };
+        assert_eq!(*span as usize, size_of::<super::Params>());
+        let field = members.last().unwrap();
+        assert_eq!(field.name.as_deref(), Some("interior_contact"));
+        assert_eq!(field.offset as usize, offset_of!(super::Params, interior_contact));
+        assert!(matches!(m.types[field.ty].inner, naga::TypeInner::Vector { size: naga::VectorSize::Quad, scalar: naga::Scalar { kind: naga::ScalarKind::Uint, width: 4 } }));
+    }
+}
+
 /// The kernel's bind group layouts are what its source declares, in every layout and traversal: a variant's
 /// bindings are the layout's, each of its kind (a storage buffer's access too), but for the loop guard's count,
 /// which a layout as written has room for and a kernel without the guard does not name.

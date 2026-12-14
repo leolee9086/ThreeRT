@@ -1433,6 +1433,15 @@ impl LiveCore {
         Ok(-s.max(1e-30).log2())
     }
 
+    /// 隔离实验：仅供刚加载、出图后立即销毁的固定场景使用。交互场景不调用。
+    pub fn enable_static_contact_probe(&mut self) {
+        let mode = self.sc.base.interior_contact[3];
+        let allowed = matches!(mode, 1 | 2);
+        self.sc.base.interior_contact[0] = if allowed { mode } else { 0 };
+        self.sc.timings.push(("contact_mode".into(), self.sc.base.interior_contact[0] as f64));
+        self.sc.timings.push(("contact_static_enabled".into(), u8::from(allowed) as f64));
+    }
+
     /// Phases of the last scene (re)load, ms.
     pub fn load_timings(&self) -> &[(String, f64)] {
         &self.sc.timings
