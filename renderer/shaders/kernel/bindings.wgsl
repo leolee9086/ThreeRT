@@ -74,8 +74,7 @@ const MAT_NO_TONEMAP: i32 = 16;
 override LIVE: bool = false;
 // The live renderer's approximations (gpu::A_*; docs/RUNTIME.md "How live differs from offline"): what a live path
 // leaves out or takes a cheaper way to stay in its frame, each a bit, each with the bias and the cost it was measured
-// at. A pipeline's constant, as FEAT is: a kernel without one has no code for it. Offline has none; a live view has
-// them all unless it asks otherwise (THREERT_APPROX), which is how a live picture is held to the offline one.
+// at. Offline has none; live defaults to A_DEFAULT unless explicitly overridden (THREERT_APPROX).
 override APPROX: u32 = 0u;
 const A_GLASS_SHADOWS: u32 = 1u;   // shadow rays to the analytic lights and the sky pass glass in full, untinted (`shadow_tr`)
 const A_MEDIA_SHADOWS: u32 = 2u;   // of the media only the homogeneous ones dim shadow rays (`media_shadows`)
@@ -680,4 +679,3 @@ fn emitter_pmf(ei: u32, em: EmitterTri, x: vec3<f32>, n: vec3<f32>) -> f32 {
     }
     return p * we / wsum;
 }
-

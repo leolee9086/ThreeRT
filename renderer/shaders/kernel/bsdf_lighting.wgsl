@@ -93,6 +93,15 @@ fn fresnel_dielectric(c: f32, eta: f32) -> f32 {
     return 0.5 * a * a * (1.0 + b * b);
 }
 
+// 平行薄片的两次折射抵消。仅对传播方向使用净折射率，反射率仍需真实 IOR。
+fn transmission_eta(thin: bool, eta: f32) -> f32 {
+    return select(eta, 1.0, thin);
+}
+fn clear_transmission(d: vec3<f32>, n: vec3<f32>, eta: f32) -> vec3<f32> {
+    if (eta == 1.0) { return d; }
+    return refract(d, n, 1.0 / eta);
+}
+
 // Thin-walled Air->Glass->Air slab reflectance with infinite internal inter-reflections: R = 2 F / (1 + F).
 fn fresnel_dielectric_thin(c: f32, ior: f32) -> f32 {
     let f = fresnel_dielectric(c, ior);
@@ -1491,4 +1500,3 @@ fn direct_light_sampled(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     dl_part = DL_ALL;
     return sum;
 }
-

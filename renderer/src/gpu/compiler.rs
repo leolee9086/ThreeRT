@@ -303,7 +303,7 @@ pub struct GpuOptions {
     /// A directory to keep compiled pipelines in between runs (pipeline_cache.rs). None: nothing is kept.
     pub pipeline_cache: Option<std::path::PathBuf>,
     pub kernel: KernelSwitches,
-    /// The live renderer's approximations (`A_*`). None: all of them (`A_LIVE`). 0: a live view whose kernel is the
+    /// The live renderer's approximations (`A_*`). None: `A_DEFAULT`. 0: a live view whose kernel is the
     /// offline one's estimator, slower, for holding its picture to the offline render's.
     pub approx: Option<u32>,
     /// Pipeline tier override (`THREERT_TIER=native|web|auto`). None: selected automatically from adapter capabilities.
@@ -916,7 +916,7 @@ impl Kernel {
         functions.hash(&mut h);
         volume_functions.hash(&mut h);
         geometry_functions.hash(&mut h);
-        Kernel { features: features(scene), functions, volume_functions, geometry_functions, hash: h.finish(), approx: A_LIVE }
+        Kernel { features: features(scene), functions, volume_functions, geometry_functions, hash: h.finish(), approx: A_DEFAULT }
     }
 }
 

@@ -647,8 +647,9 @@ pub const A_CUTOUT_DEEP: u32 = 32;
 /// compensation, secondary-bounce roughness floor, clear-glass primary chain with deterministic outer Fresnel
 /// reflection split, and cross-frame reservoir / joint-guide specular reuse.
 pub const A_PATH_REG: u32 = 64;
-/// All of them: what a live view takes unless it asks otherwise (`GpuOptions::approx`).
+/// 支持的全部近似位；不等于默认启用的位。
 pub const A_LIVE: u32 = 127;
+pub const A_DEFAULT: u32 = A_LIVE & !A_GLASS_SHADOWS;
 
 // Kernel features (`override FEAT` in pathtrace.wgsl).
 pub const F_MASKED: u32 = 1;
@@ -1049,7 +1050,7 @@ impl Gpu {
         let pipeline_cache = cache_feature.and_then(|_| crate::pipeline_cache::PipelineCache::open(&device, options.pipeline_cache.as_ref()?, &adapter_info)).map(std::sync::Arc::new);
         let whole_tables = !merged && !options.table_views_on(merged, cfg!(target_os = "android"));
         let switches = options.kernel;
-        let approx = options.approx.unwrap_or(A_LIVE) & A_LIVE;
+        let approx = options.approx.unwrap_or(A_DEFAULT) & A_LIVE;
         let src = kernel_template();
         // Bounds checks are not needed: all indices come from our own BVH / scene builder.
         let module = unsafe {
@@ -1989,4 +1990,3 @@ impl Gpu {
         Ok(frame)
     }
 }
-

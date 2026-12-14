@@ -323,22 +323,35 @@ fn glass_at(h: Hit, d: vec3<f32>, t: f32) -> GlassAt {
     }
     let m = material_at(material_of(a, h.inst));
     var g = GlassAt(normalize(cross(e1, e2)) * side, 0.0, false, (m.tex1.z & MAT_THIN_WALLED) != 0, vec3<f32>(1.0));
-    var tr = clamp(m.layer.x, 0.0, 1.0) * (1.0 - clamp(m.params.x, 0.0, 1.0));
+    var tr = clamp(m.layer.x, 0.0, 1.0);
+    var rough = m.params.y;
+    var metal = m.params.x;
     if (tr <= 0.0) { return g; }
     g.tint = m.base_color.rgb;
     if (has(F_TINT)) { g.tint *= obj_tint(object_of(a)); }
     if (has(F_VCOLOR) && m.uv.w > 0.0) { g.tint *= vcolor(h.tri, h.u, h.v); }
-    if (has(F_TEX) && (m.tex0.x >= 0 || m.uv.z > 0.5)) {
+    if (has(F_TEX) && (m.tex0.x >= 0 || m.uv.z > 0.5 || m.tex0.z >= 0 || m.tex0.w >= 0)) {
         let uv = mesh_uv(a, m, h.u, h.v);
         let fp = max(t * 2.0 * P.cam_pos.w / lod_height(), 1e-7);
         let lod = mesh_lod(mesh_density(e1, e2, a, m), fp * fp, 1.0) - LOD_BIAS;
         if (m.tex0.x >= 0) { g.tint *= srgb_to_linear(tex(m.tex0.x, uv, lod).rgb); }
         if (m.uv.z > 0.5) { tr *= tex(i32(m.uv.z) - 1, uv, lod).r; }
+        if (m.tex0.z >= 0) {
+            let rm = tex(m.tex0.z, uv, lod);
+            rough = select(rough * rm.g, 1.0 - m.mp[0].a * rm.a, (m.tex1.z & 32) != 0);
+        }
+        if (m.tex0.w >= 0) { metal *= tex(m.tex0.w, uv, lod).b; }
     }
+    tr *= 1.0 - clamp(metal, 0.0, 1.0);
     let c = abs(dot(g.ng, d));
     let ior = max(m.layer.y, 1.0001);
     let eta = select(1.0 / ior, ior, dot(g.ng, d) > 0.0);
     g.tir = !g.thin && eta * eta * (1.0 - c * c) >= 1.0;
+    // 光滑薄片使用与相机相同的双界面 Fresnel，而非在斜入射角套用正入射近似。
+    if (g.thin && rough <= GLASS_DELTA) {
+        g.share = tr * (1.0 - fresnel_dielectric_thin(c, ior));
+        return g;
+    }
     // (Schlick from either side, no total reflection: the ray goes straight where the light it stands for refracts,
     // glass_tr. With the dielectric's own reflectance a surface seen past the critical angle let the whole sky
     // through: water/furnace 1.16.)
@@ -347,7 +360,7 @@ fn glass_at(h: Hit, d: vec3<f32>, t: f32) -> GlassAt {
     let f0_eff = select(f0, (2.0 * f0) / (1.0 + f0), g.thin);
     // What the interface lets through: all but the specular lobe's directional albedo at this roughness and angle (as
     // `lobes` has it: `spec_terms`).
-    g.share = tr * (1.0 - spec_terms(vec3<f32>(f0_eff), energy_lookup(clamp(m.params.y, 0.02, 1.0), c), P.misc.z).e.x);
+    g.share = tr * (1.0 - spec_terms(vec3<f32>(f0_eff), energy_lookup(clamp(rough, 0.02, 1.0), c), P.misc.z).e.x);
     return g;
 }
 
@@ -983,4 +996,3 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     }
     return s;
 }
-

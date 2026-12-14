@@ -1234,8 +1234,8 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
         if (i == 0u) { first = h.t; }
         let s = surface(o, d, h, footprint + h.t * 2.0 * P.cam_pos.w / lod_height());
         // Continue through the back face of a clear solid to the material visible behind it.
-        if (i == 0u && through_glass && !s.front && s.transmission > 0.0 && s.roughness < GLASS_DELTA) {
-            let exit_d = refract(d, s.n, s.ior);
+        if (i == 0u && through_glass && (s.thin || !s.front) && s.transmission > 0.0 && s.roughness <= GLASS_DELTA) {
+            let exit_d = clear_transmission(d, s.n, transmission_eta(s.thin, 1.0 / s.ior));
             d = select(reflect(d, s.n), exit_d, dot(exit_d, exit_d) > 0.0);
             o = offset_origin(s.p, d);
             continue;
@@ -1344,7 +1344,7 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
         var share = reflection;
         alb += sharp * specular.rgb * reflected.albedo;
         if (diffuse.w > 0.0 && specular.w > 0.0) {
-            let refracted = refract(d, normal, 1.0 / specular.w);
+            let refracted = clear_transmission(d, normal, specular.w);
             if (dot(refracted, refracted) > 0.0) {
                 let transmitted = guide_hit(x, refracted, width, true);
                 let weight = diffuse.w * (1.0 - reflection);
@@ -1531,4 +1531,3 @@ fn cache_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     cache_val_store(i * 2u, v);
     cache_val_store(i * 2u + 1u, ind);
 }
-

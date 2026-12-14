@@ -309,7 +309,7 @@ fn follow_mirrors(o: vec3<f32>, d: vec3<f32>, hit: Hit, longest: u32) -> Followe
         if (is_gls) {
             if (s.thin) {
                 f_diel = fresnel_dielectric_thin(nov, s.ior);
-                next_d = sd;
+                next_d = clear_transmission(sd, s.n, transmission_eta(s.thin, s.ior));
                 if (f_diel >= 0.98) {
                     glass_abort = glass_chain || in_slab;
                     break;
@@ -317,7 +317,7 @@ fn follow_mirrors(o: vec3<f32>, d: vec3<f32>, hit: Hit, longest: u32) -> Followe
             } else {
                 let eta = select(1.0 / s.ior, s.ior, s.front);
                 f_diel = fresnel_dielectric(nov, eta);
-                next_d = refract(sd, s.n, 1.0 / eta);
+                next_d = clear_transmission(sd, s.n, eta);
                 // Entering a slab (`s.front`) may refract up to grazing (`dot >= 0.72`, up to ~85 deg incidence in ior 1.5)
                 // because a parallel exit face un-bends the ray back to `d`. Exiting a strongly curved solid (`dot(s.n, slab_n) < 0.92`
                 // or `dot(next_d, d) < 0.90`) or hitting total internal reflection rolls back the whole glass chain so `main`
@@ -1291,7 +1291,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // MetalFX takes the directional reflectances of the layered BSDF, including glass and coat.
                 guide_diffuse = lb.diffuse * lb.kd * (1.0 - lb.e_coat);
                 refl_e = cache_reflectance(lb) - guide_diffuse;
-                if (has(F_GLASS)) { guide_glass = vec2<f32>(s.transmission * (1.0 - s.metallic), lb.eta); }
+                if (has(F_GLASS)) { guide_glass = vec2<f32>(s.transmission * (1.0 - s.metallic), transmission_eta(s.thin, lb.eta)); }
             }
             if (sampled_spec && !through && lb.coat <= 0.0) {
                 refl_l = l;
