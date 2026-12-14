@@ -156,6 +156,9 @@ impl Gpu {
                 // 限制待提交的暂存数据，不限制场景总量，也不缩小原图。
                 if pending > 0 && pending + img.as_raw().len() > 128 << 20 {
                     self.queue.submit([]);
+                    // 分批提交不等于已释放暂存，原尺寸图集构建时回收已完成的复制。
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
                     pending = 0;
                 }
                 pending += img.as_raw().len();

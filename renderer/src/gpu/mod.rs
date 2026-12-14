@@ -987,6 +987,9 @@ impl Gpu {
         if subgroups {
             features |= wgpu::Features::SUBGROUP;
         }
+        if !merged && adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+            features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+        }
         if !merged && adapter.features().contains(wgpu::Features::FLOAT32_FILTERABLE) {
             features |= wgpu::Features::FLOAT32_FILTERABLE;
         }
