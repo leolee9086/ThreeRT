@@ -7,17 +7,21 @@ struct InteriorFlight {
 
 // u.x 均匀选通道，u.y 采样光学距离，均为 [0,1)。零消光通道可直接逃逸。
 // 碰撞密度和穿界概率质量必须分开归一化；不能以平均消光替代 RGB 透射。
+fn interior_distance(rate: vec3<f32>, u: vec2<f32>, limit: f32) -> f32 {
+    let k = rate[min(2u, u32(3.0*u.x))];
+    if (k <= 0.0) { return limit; }
+    return min(limit, -log(1.0-u.y)/k);
+}
+
 fn interior_flight(a: vec3<f32>, s: vec3<f32>, boundary_m: f32, u: vec2<f32>) -> InteriorFlight {
-    let rate = a + s;
-    if (all(s == vec3<f32>(0.0))) {
-        return InteriorFlight(boundary_m, false, exp(-a * boundary_m));
-    }
-    let k = rate[min(2u, u32(3.0 * u.x))];
     var t = boundary_m;
-    if (k > 0.0) {
-        t = min(boundary_m, -log(1.0 - u.y) / k);
-    }
-    let collision = t < boundary_m;
+    if (any(s > vec3<f32>(0.0))) { t = interior_distance(a+s,u,boundary_m); }
+    return interior_event(a,s,t,t<boundary_m);
+}
+
+fn interior_event(a: vec3<f32>, s: vec3<f32>, t: f32, collision: bool) -> InteriorFlight {
+    let rate = a+s;
+    if (all(s == vec3<f32>(0.0))) { return InteriorFlight(t,false,exp(-a*t)); }
     // 提取共用指数，长光程下避免分子、分母同时下溢。
     let m = min(rate.x, min(rate.y, rate.z));
     let tr = exp(-(rate - vec3<f32>(m)) * t);

@@ -932,6 +932,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var depth = 0u; depth <= last; depth++) {
         cur_depth = depth;
         var hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
+        // 先生成介质事件候选。落在自由程以外的交点不可能改变本段结果。
+        var flight_limit = INF;
+        var absorption = vec3<f32>(0.0);
+        var sc = vec4<f32>(0.0);
+        if (has(F_INTERIOR) && interiors.count > 0u) {
+            let layer = interior_top(interiors);
+            // 内部段（包括全反射）用补偿轮盘终止，不能耗尽普通表面的反弹额度。
+            // 逆向辐亮度在入射时乘了 1/n²；用还原后的权重判定生存率，不把折射当吸收。
+            interior_steps++;
+            if (interior_steps > P.counts.w) {
+                let importance = max(thr.x,max(thr.y,thr.z)) * layer.ior * layer.ior;
+                let q_inside = min(importance,0.99);
+                if (q_inside <= 0.0 || rng1(rng_sub(rng_dim(D_RR),interior_steps)) >= q_inside) { break; }
+                thr /= q_inside;
+            }
+            // 不能把轮盘稀有长路径的补偿权重再次裁掉。
+            clamp_v = INF;
+            let medium = material_at(layer.medium-1u);
+            absorption = medium.mp[5].xyz;
+            sc = medium.mp[6];
+            if (any(sc.xyz > vec3<f32>(0.0))) {
+                let u = rng2(rng_sub(rng_dim(D_MEDIA), 19u));
+                flight_limit = interior_distance(absorption+sc.xyz, u, INF);
+            }
+        }
         if (LIVE && depth == 0u) {
             // A live frame's camera hit is its first pass's (`first_hit`). Where a mirror chain follows it, the path
             // starts at the surface the chain shows, with what the chain left of the light and added to it: that
@@ -965,30 +990,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 hit = c.seen;
             }
+        } else if (has(F_INTERIOR) && interiors.count > 0u) {
+            hit = trace(o,d,flight_limit,TRACE_CLOSEST);
         } else {
             hit = trace_segment(o, d, depth == 0u);
         }
-        // 进入显式实体后，每一段先比较自由程和真实最近交点，碰撞早于边界才改变方向。
         if (has(F_INTERIOR) && interiors.count > 0u) {
-            let layer = interior_top(interiors);
-            // 内部段（包括全反射）用补偿轮盘终止，不能耗尽普通表面的反弹额度。
-            // 逆向辐亮度在入射时乘了 1/n²；用还原后的权重判定生存率，不把折射当吸收。
-            interior_steps++;
-            if (interior_steps > P.counts.w) {
-                let importance = max(thr.x,max(thr.y,thr.z)) * layer.ior * layer.ior;
-                let q_inside = min(importance,0.99);
-                if (q_inside <= 0.0 || rng1(rng_sub(rng_dim(D_RR),interior_steps)) >= q_inside) { break; }
-                thr /= q_inside;
-            }
-            // 不能把轮盘稀有长路径的补偿权重再次裁掉。
-            clamp_v = INF;
-            let medium = material_at(layer.medium-1u);
-            let a = medium.mp[5].xyz;
-            let sc = medium.mp[6];
-            if (hit.tri == 0xffffffffu) { break; }
-            var u = vec2<f32>(0.0);
-            if (any(sc.xyz > vec3<f32>(0.0))) { u = rng2(rng_sub(rng_dim(D_MEDIA), 19u)); }
-            let flight = interior_flight(a,sc.xyz,hit.t,u);
+            let collision = hit.tri == 0xffffffffu;
+            if (collision && flight_limit == INF) { break; }
+            let flight = interior_event(absorption,sc.xyz,select(hit.t,flight_limit,collision),collision);
             thr *= flight.weight;
             if (flight.scatter) {
                 if (all(thr == vec3<f32>(0.0))) { break; }
