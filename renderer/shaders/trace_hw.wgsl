@@ -80,6 +80,11 @@
             hole = true;
         }
         if (first) { first = false; } else { t0 = t + 1e-4 * max(1.0, t); }
+        // 跨过透明遮罩的推进量可能已越过自由程/灯距；不能再提交负长度的查询。
+        if (t0 >= tmax_in) {
+            if (any && hole) { shadow_hole = true; }
+            return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
+        }
     }
     if (any) { return Hit(t0, 0u, 0.0, 0.0, NO_INST, 0u); }
     return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
