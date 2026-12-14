@@ -35,3 +35,45 @@ fn interior_hg_cos(g: f32, u: f32) -> f32 {
     let c = 1.0 - 0.5*z*z*(1.0-x)*(2.0+h*(1.0+x));
     return clamp(select(c, -c, g < 0.0), -1.0, 1.0);
 }
+
+// 边界 ID 与介质 ID 分离，同一材质的两个实例可独立退出。0 号介质代表外部。
+// 私有工作集容量只约束同时重叠的实体数，不是路径长度；异常返回状态，禁止静默覆盖。
+const INTERIOR_SLOTS: u32 = 8u;
+struct InteriorLayer { boundary: u32, medium: u32, priority: u32, ior: f32 }
+struct InteriorSet { layers: array<InteriorLayer, INTERIOR_SLOTS>, count: u32 }
+struct InteriorCrossing {
+    after: InteriorSet,
+    eta_i_over_t: f32,
+    changed: bool,
+    status: u32, // 0 成功，1 进出不匹配，2 容量不足
+}
+fn interior_top(state: InteriorSet) -> InteriorLayer {
+    var top = InteriorLayer(0u,0u,0xffffffffu,1.0);
+    for (var j=0u; j<state.count; j++) {
+        let layer = state.layers[j];
+        // 小值优先；同级时最近进入者优先。删除中间层必须保持剩余顺序。
+        if (layer.priority <= top.priority) { top = layer; }
+    }
+    return top;
+}
+
+// 只计算候选。反射（包括全反射）沿用原集合；透射或被高优先级遮蔽的边界才提交 after。
+fn interior_cross(state: InteriorSet, layer: InteriorLayer, entering: bool) -> InteriorCrossing {
+    var pos = state.count;
+    for (var j=0u; j<state.count; j++) {
+        if (state.layers[j].boundary == layer.boundary) { pos=j; break; }
+    }
+    if (entering == (pos < state.count)) { return InteriorCrossing(state,1.0,false,1u); }
+    var next = state;
+    if (entering) {
+        if (state.count == INTERIOR_SLOTS) { return InteriorCrossing(state,1.0,false,2u); }
+        next.layers[pos] = layer;
+        next.count++;
+    } else {
+        next.count--;
+        for (var j=pos; j<next.count; j++) { next.layers[j]=state.layers[j+1u]; }
+    }
+    let a = interior_top(state);
+    let b = interior_top(next);
+    return InteriorCrossing(next,a.ior/b.ior,a.medium!=b.medium,0u);
+}
