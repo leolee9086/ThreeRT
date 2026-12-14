@@ -929,12 +929,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var ir_withheld = vec3<f32>(0.0);
     var interiors: InteriorSet;
     var interior_steps = 0u;
+    var null_interface = false;
     var interface_min = 0.0;
     for (var depth = 0u; depth <= last; depth++) {
         cur_depth = depth;
         // 只在离开界面的首段排除零距自交，散射后的下一段必须重新从零开始。
         let segment_min = interface_min;
         interface_min = 0.0;
+        let straight_crossing = null_interface;
+        null_interface = false;
         var hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
         // 先生成介质事件候选。落在自由程以外的交点不可能改变本段结果。
         var flight_limit = INF;
@@ -944,8 +947,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let layer = interior_top(interiors);
             // 内部段（包括全反射）用补偿轮盘终止，不能耗尽普通表面的反弹额度。
             // 逆向辐亮度在入射时乘了 1/n²；用还原后的权重判定生存率，不把折射当吸收。
-            interior_steps++;
-            if (interior_steps > P.counts.w) {
+            // 等折射率直穿只把同一条直线分段积分，没有新增随机游走方向。
+            // 不因边界分段额外抽轮盘；后续散射、折射及全反射仍正常计数。
+            if (!straight_crossing) { interior_steps++; }
+            if (!straight_crossing && interior_steps > P.counts.w) {
                 let importance = max(thr.x,max(thr.y,thr.z)) * layer.ior * layer.ior;
                 let q_inside = min(importance,0.99);
                 if (q_inside <= 0.0 || rng1(rng_sub(rng_dim(D_RR),interior_steps)) >= q_inside) { break; }
@@ -1166,6 +1171,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             else if (transmit && transmission_left > 0u) { transmission_left--; last++; }
             if (transmit) {
                 interiors = edge.after;
+                null_interface = eta == 1.0;
                 if (eta != 1.0) { d = normalize(ft); thr *= eta * eta; }
             } else { d = reflect(d,s.n); }
             if ((dot(d,s.ng) < 0.0) != transmit) { break; }
