@@ -4,11 +4,65 @@ use super::compiler::{guard_limit, kernel_checks_of, writes_field, RECORDS};
 use super::effects::{LeafJob, SkinJob, SKIN_BLOCK, SKIN_ROW};
 use super::*;
 
+/// 仅计算实际 WESL 生成模块中的静态调用路径；不展开循环，也不等同于驱动机器码。
+#[test]
+fn fixed_view_call_sites() {
+    fn visit(block: &naga::Block, counts: &mut [u64], paths: u64) {
+        use naga::Statement as S;
+        for stmt in block.iter() {
+            match stmt {
+                S::Call { function, .. } => counts[function.index()] += paths,
+                S::Block(b) => visit(b, counts, paths),
+                S::If { accept, reject, .. } => { visit(accept, counts, paths); visit(reject, counts, paths); }
+                S::Switch { cases, .. } => for case in cases { visit(&case.body, counts, paths); },
+                S::Loop { body, continuing, .. } => { visit(body, counts, paths); visit(continuing, counts, paths); }
+                _ => {}
+            }
+        }
+    }
+    let v = KernelVariant { runtime_view: true, native_tier: true, subgroups: true, ..KernelVariant::new(true, KernelSwitches::from_env(), F_INTERIOR) };
+    let source = kernel_wgsl(&kernel_template(), &v);
+    let module = naga::front::wgsl::parse_str(&source).unwrap();
+    let functions: Vec<_> = module.functions.iter().map(|(_, f)| f).collect();
+    for name in ["first_hit", "direct", "media_train", "main", "finish"] {
+        let entry = module.entry_points.iter().find(|e| e.name == name).unwrap();
+        let mut counts = vec![0u64; functions.len()];
+        visit(&entry.function.body, &mut counts, 1);
+        // Naga 被调函数一定在调用者之前。沿逆序传播各调用点的静态重数。
+        for i in (0..functions.len()).rev() {
+            let paths = counts[i];
+            if paths != 0 { visit(&functions[i].body, &mut counts, paths); }
+        }
+        let mut costs: Vec<_> = functions.iter().zip(counts).map(|(f,n)| (n * f.expressions.len() as u64, f.name.as_deref().unwrap_or("?"), n)).collect();
+        costs.sort_unstable_by(|a,b| b.cmp(a));
+        let total = costs.iter().map(|x| x.0).sum::<u64>() + entry.function.expressions.len() as u64;
+        eprintln!("ir_sites {name} expanded_expr={total} top={:?}", &costs[..8]);
+    }
+}
+
 /// 不读取任何场景，直接计量设备固定入口的准备；由外部指定隔离缓存目录。
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "requires native hardware ray queries"]
 fn fixed_view_device_only() {
+    // 仅在隔离的测试子进程内调用驱动；超时时杀掉子进程，不杀其它测试或宿主。
+    const CHILD: &str = "THREERT_DEVICE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "gpu::tests::fixed_view_device_only", "--nocapture"])
+            .env(CHILD, "1").spawn().unwrap();
+        let limit = std::time::Duration::from_secs(20);
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() { assert!(status.success(), "{status}"); return; }
+            if start.elapsed() >= limit {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("设备准备超过 20 秒；已停止本次测量，未取得完整耗时");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     let start = Instant::now();
     let gpu = Gpu::new().unwrap();
     eprintln!("device_only adapter={} device_ms={}", gpu.adapter_info.name, start.elapsed().as_millis());
