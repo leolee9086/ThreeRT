@@ -71,7 +71,7 @@ mod state;
 mod targets;
 #[cfg(test)]
 pub(crate) use targets::live_source;
-pub(crate) use targets::Targets;
+pub(crate) use targets::{Passes, Targets};
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::{parse_cmd, parse_launch, parse_opts, run, save_bgra};
 pub use frame_gen::FrameGenerationStatus;
@@ -293,7 +293,7 @@ pub struct LiveCore {
     /// The sources the game gave its density grids since the last frame (`World::grid_sources`), for the grid pass.
     grid_sources: std::collections::BTreeMap<u32, Vec<f32>>,
     pub g: gpu::Gpu,
-    passes: Passes,
+    passes: std::sync::Arc<Passes>,
     pub targets: Targets,
     sc: LoadedScene,
     /// How a frame is taken and shown, and the environment: beside the scene's data (state.rs).
@@ -654,7 +654,11 @@ impl LiveCore {
 
     /// A live view of the engine's world; asset files resolve against `assets`.
     pub fn new(g: gpu::Gpu, world: &World, assets: &Path, presets: &Path, w: u32, h: u32) -> Result<LiveCore> {
-        let passes = Passes::new(&g);
+        // 固定设备已发布所有布局与后处理入口；这里只分配尺寸相关目标和绑定。
+        let passes = match g.fixed_view() {
+            Some(set) => std::sync::Arc::clone(&set.post),
+            None => std::sync::Arc::new(Passes::new(&g)),
+        };
         // The scene's post preset replaces this LUT below (apply_post).
         let cache_on = !std::env::var("THREERT_CACHE").is_ok_and(|v| v == "0");
         // (Without the cache the kernel binds one of one entry.)

@@ -59,7 +59,7 @@ pub(crate) fn live_source_for(subgroups: bool) -> std::borrow::Cow<'static, str>
     std::borrow::Cow::Owned(out)
 }
 
-pub(super) struct Passes {
+pub(crate) struct Passes {
     /// Each pass's bind group layout: the bindings it uses.
     pub(super) layouts: Vec<wgpu::BindGroupLayout>,
     /// The passes in `layout::PASSES`' order, with the grid each runs over.
@@ -78,7 +78,7 @@ fn layout_entry(b: &layout::Binding) -> wgpu::BindGroupLayoutEntry {
 }
 
 impl Passes {
-    pub(super) fn new(g: &gpu::Gpu) -> Passes {
+    pub(crate) fn new(g: &gpu::Gpu) -> Passes {
         layout::check();
         let native_tier = g.is_native_tier();
         let limit = g.max_stage_storage_buffers;

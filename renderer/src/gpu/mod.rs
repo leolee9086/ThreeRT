@@ -83,6 +83,7 @@ impl PipelineTier {
 /// 设备发布完整光追入口集。没有 Scene 参数，也没有按缺失项编译的入口。
 pub(crate) struct FixedView {
     skin: wgpu::ComputePipeline,
+    pub(crate) post: std::sync::Arc<crate::live::Passes>,
     pub(crate) main: wgpu::ComputePipeline,
     pub(crate) passes: std::collections::HashMap<&'static str, wgpu::ComputePipeline>,
 }
@@ -121,7 +122,9 @@ impl Gpu {
         self.emitter_fill_pipeline();
         self.weigh_pipelines();
         let skin = self.create_skin_pipeline();
-        self.fixed_view = Some(FixedView { main, passes, skin });
+        // 后处理布局只依赖设备能力，不等首个场景，也不在视口重建时重新编译。
+        let post = std::sync::Arc::new(crate::live::Passes::new(&self));
+        self.fixed_view = Some(FixedView { main, passes, skin, post });
         Ok(self)
     }
 }
