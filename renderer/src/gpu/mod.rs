@@ -1208,26 +1208,19 @@ impl Gpu {
             && (!translucent || self.tl_pipelines.lock().unwrap().contains_key(&(k.features, k.hash, true, k.approx_of(true))))
     }
 
-    /// 设备级预备，不依赖模型。两个工作线程分别负责普通实例和带贴图实例。
-    /// 返回的工作由宿主放到后台，生命周期与设备缓存绑定，不持有视口或场景。
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn prepare_viewport(&self) -> impl FnOnce() + Send + use<> {
-        let (maker, cache, approx) = (self.maker(), self.pipeline_cache.clone(), self.approx);
+    /// 场景准备完毕后生成一次，预备、上传和绘制共享此描述，不猜测材质特性。
+    pub(crate) fn scene_kernel(&self, scene: &Scene) -> Kernel {
+        Kernel { approx: self.approx, ..Kernel::new(scene) }
+    }
+
+    pub(crate) fn viewport_passes(&self, k: &Kernel, guides: bool, out_guides: bool) -> Vec<&'static str> {
         let mut passes = vec!["first_hit", "direct"];
         if self.is_native_tier() { passes.extend(["direct_temporal", "indirect_temporal", "indirect_spatial"]); }
         if !self.merged { passes.push("finish"); }
-        move || std::thread::scope(|scope| {
-            for features in [F_INST, F_INST | F_TEX] {
-                let (maker, cache, passes) = (&maker, &cache, &passes);
-                scope.spawn(move || {
-                    let _batch = cache.as_ref().map(|c| c.batch());
-                    let compiled = cache.as_ref().map(|c| c.for_pipeline());
-                    let k = Kernel::from_sources(features, String::new(), String::new(), String::new(), approx);
-                    maker.pipeline(&k, true, compiled);
-                    for entry in passes { maker.pass(&k, entry, compiled); }
-                });
-            }
-        })
+        if guides { passes.push("surface_guides"); }
+        if out_guides { passes.push("guides"); }
+        if k.features & F_MEDIA != 0 { passes.extend(["media_train", "media_composite"]); }
+        passes
     }
 
     /// Makes what `kernel_ready` asks of `k` on another thread, each pipeline on one of its own (a driver compiles a
@@ -1320,6 +1313,11 @@ impl Gpu {
     /// bind group used by both the offline and the live kernels. `accum` holds one 80-byte Pixel per output pixel.
     #[allow(clippy::too_many_arguments)]
     pub fn upload(&self, scene: &Scene, accum: &wgpu::Buffer, nodes: &[u8], emitters: &[[f32; 4]], emitter_tris: &[crate::GpuEmitterTri], emitter_runs: &crate::EmitterRuns, light_tree: &[[f32; 4]], env: &EnvMap, env_cdf: &[f32], energy: &[[f32; 4]], timings: &mut Vec<(String, f64)>) -> Result<Uploaded> {
+        self.upload_kernel(self.scene_kernel(scene), scene, accum, nodes, emitters, emitter_tris, emitter_runs, light_tree, env, env_cdf, energy, timings)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_kernel(&self, kernel: Kernel, scene: &Scene, accum: &wgpu::Buffer, nodes: &[u8], emitters: &[[f32; 4]], emitter_tris: &[crate::GpuEmitterTri], emitter_runs: &crate::EmitterRuns, light_tree: &[[f32; 4]], env: &EnvMap, env_cdf: &[f32], energy: &[[f32; 4]], timings: &mut Vec<(String, f64)>) -> Result<Uploaded> {
         let d = &self.device;
         let t0 = Instant::now();
         // (A buffer is never empty: zeros where the scene has nothing for it.)
@@ -1574,7 +1572,6 @@ impl Gpu {
         }
         let bg_parts = BindParts { nodes: b_nodes, leaves: b_leaves, tex_view, env_view, sampler, grid_view };
         let bg = self.scene_bind_group(&SceneBuffers { params: &b_params, vertices: &b_vertices, heap: &heap, words: &words, prev_vertices: &b_prev, accum: &b_accum, parts: &bg_parts, accel: accel.as_ref() });
-        let kernel = Kernel { approx: self.approx, ..Kernel::new(scene) };
         // Translucent particles (hardware RT): the translucency pass's own TLAS, built again after the particle pass:
         // an instance of it a system's mesh, the instance's record in its custom data as in the scene's TLAS.
         let layered: Vec<(u32, u32)> = scene.particles.iter().filter(|p| p.translucent).filter_map(|p| scene.instances.iter().position(|i| i.mesh == p.mesh).map(|r| (p.mesh, r as u32))).collect();

@@ -210,23 +210,7 @@ impl LiveCore {
         if self.kernel.as_ref().is_some_and(|k| key(k) == key(wanted)) {
             return;
         }
-        // (What a frame asks: as the load makes them, and the guides and the translucency pass where it has them.)
-        let mut passes: Vec<&'static str> = vec!["first_hit", "direct"];
-        if self.g.is_native_tier() {
-            passes.extend(["direct_temporal", "indirect_temporal", "indirect_spatial"]);
-        }
-        if !self.g.merged {
-            passes.push("finish");
-        }
-        if guides {
-            passes.push("surface_guides");
-        }
-        if out_guides {
-            passes.push("guides");
-        }
-        if wanted.features & gpu::F_MEDIA != 0 {
-            passes.extend(["media_train", "media_composite"]);
-        }
+        let passes = self.g.viewport_passes(wanted, guides, out_guides);
         let translucent = self.sc.up.translucent.is_some();
         if self.kernel.is_none() || self.fixed_dt.is_some() || cfg!(target_arch = "wasm32") || self.g.kernel_ready(wanted, &passes, translucent) {
             self.kernel = Some(wanted.clone());
