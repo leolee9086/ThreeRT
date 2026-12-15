@@ -48,6 +48,7 @@ fn feature_bits_are_distinct() {
         ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
         ("F_VCOLOR", F_VCOLOR), ("F_AERIAL", F_AERIAL), ("F_GRID", F_GRID), ("F_LISTS", F_LISTS), ("F_IFUNC", F_IFUNC), ("F_IGLASS", F_IGLASS),
         ("F_DEFORM", F_DEFORM), ("F_PART", F_PART), ("F_MIRROR", F_MIRROR),
+        ("F_INTERIOR", F_INTERIOR), ("F_COVERAGE", F_COVERAGE),
     ];
     let mut seen = 0u32;
     for (name, bit) in all {
@@ -72,7 +73,8 @@ fn feature_bits_are_distinct() {
     assert!(wgsl.contains(&format!("const RIS_EXACT: u32 = {RIS_EXACT}u;")), "RIS_EXACT: pathtrace.wgsl and gpu.rs differ");
     for line in wgsl.lines().filter(|l| l.starts_with("const F_")) {
         let name = &line[6..line.find(':').unwrap()];
-        let value: u32 = line[line.find('=').unwrap() + 1..line.find("u;").unwrap()].trim().parse().unwrap();
+        let literal = line[line.find('=').unwrap() + 1..line.find("u;").unwrap()].trim();
+        let value: u32 = literal.strip_prefix("0x").map_or_else(|| literal.parse(), |hex| u32::from_str_radix(hex, 16)).unwrap();
         let rust = all.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name}: not in gpu.rs")).1;
         assert_eq!(value, rust, "{name}: pathtrace.wgsl and gpu.rs differ");
     }
@@ -512,7 +514,7 @@ fn wgpu_takes_bind_group_entries_in_any_order() {
     assert_eq!(words[..2], [11, 22]);
 }
 
-/// A scene's features other than units are `FEAT` bits, not source: the kernel's text is the same for each, and
+/// Features outside F_SOURCE are `FEAT` bits, not source: the kernel's text is the same for each, and
 /// what they switch is fixed when a pipeline sets `FEAT` (naga's override processing; `OBJECT_STRIDE` from F_TINT).
 #[test]
 fn scene_features_are_feat_bits() {
@@ -523,6 +525,8 @@ fn scene_features_are_feat_bits() {
         assert_eq!(v(f), base, "{f:#x}");
     }
     assert_ne!(v(F_UNITS), base);
+    assert!(!base.contains("interior_cross(interiors"));
+    assert!(v(F_INTERIOR).contains("interior_cross(interiors"));
     let m = naga::front::wgsl::parse_str(&base).unwrap();
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&m).unwrap();
     for (feat, stride) in [(0, 3.0), (F_TINT, 4.0)] {

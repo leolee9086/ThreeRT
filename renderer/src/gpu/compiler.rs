@@ -60,7 +60,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 13] {
+    pub fn flags(&self) -> [(&'static str, bool); 14] {
         let (k, f) = (&self.switches, |bit: u32| self.features & bit != 0);
         [
             ("hwrt", self.hwrt),
@@ -73,6 +73,7 @@ impl KernelVariant {
             ("last_sun", k.last_sun),
             ("light_pick", k.light_pick),
             ("units", f(F_UNITS)),
+            ("solid_interior", f(F_INTERIOR)),
             ("merged", self.merged),
             ("whole_tables", self.whole_tables),
             ("guard", self.guard.is_some()),
@@ -387,7 +388,15 @@ impl KernelSwitches {
 }
 
 pub(super) type ModuleCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<(u64, u32), wgpu::ShaderModule>>>;
-pub(super) type PipelineMap<K, V = wgpu::ComputePipeline> = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<K, V>>>;
+pub(super) type PipelineMap<K, V = std::sync::Arc<std::sync::OnceLock<wgpu::ComputePipeline>>> = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<K, V>>>;
+
+// 仅在目录锁内取得槽。相同键共享一次驱动编译，不同键和已就绪的帧互不阻塞。
+fn shared_pipeline<K: Eq + std::hash::Hash>(map: &PipelineMap<K>, key: K, make: impl FnOnce() -> wgpu::ComputePipeline) -> (wgpu::ComputePipeline, bool) {
+    let slot = map.lock().unwrap().entry(key).or_default().clone();
+    let mut made = false;
+    let pipeline = slot.get_or_init(|| { made = true; make() });
+    (pipeline.clone(), made)
+}
 
 /// What a kernel variant's module and pipelines are made from and kept in: a device's, cloned to the thread that
 /// makes a variant the frame does not wait for (`Gpu::warm_kernel`). A variant is looked up, made without a lock
@@ -447,34 +456,31 @@ impl KernelMaker {
 
     pub(super) fn make(&self, k: &Kernel, live: bool, entry: &str, label: &str, layout: Option<&wgpu::PipelineLayout>, cache: Option<&wgpu::PipelineCache>) -> wgpu::ComputePipeline {
         let (module, constants) = (self.module(k), k.constants(live));
-        self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let timer = std::env::var_os("THREERT_GPU_TIMING").map(|_| std::time::Instant::now());
+        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
             layout,
             module: &module,
             entry_point: Some(entry),
             compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
             cache,
-        })
+        });
+        if let Some(start) = timer {
+            eprintln!("gpu_timing pipeline={label} features={:#010x} create_us={}", k.features, start.elapsed().as_micros());
+        }
+        pipeline
     }
 
     /// The kernel's `main` for `k` (`live`: the viewport's), and whether it was made now.
     pub(super) fn pipeline(&self, k: &Kernel, live: bool, cache: Option<&wgpu::PipelineCache>) -> (wgpu::ComputePipeline, bool) {
         let key = (k.features, k.hash, live, k.approx_of(live));
-        if let Some(p) = self.pipelines.lock().unwrap().get(&key) {
-            return (p.clone(), false);
-        }
-        let p = self.make(k, live, "main", if live { "pathtrace-live" } else { "pathtrace" }, Some(&self.layout), cache);
-        (self.pipelines.lock().unwrap().entry(key).or_insert(p).clone(), true)
+        shared_pipeline(&self.pipelines, key, || self.make(k, live, "main", if live { "pathtrace-live" } else { "pathtrace" }, Some(&self.layout), cache))
     }
 
     /// A live pass of `k` beside `main`, and whether it was made now.
     pub(super) fn pass(&self, k: &Kernel, entry: &'static str, cache: Option<&wgpu::PipelineCache>) -> (wgpu::ComputePipeline, bool) {
         let key = (k.features, k.hash, entry, k.approx);
-        if let Some(p) = self.passes.lock().unwrap().get(&key) {
-            return (p.clone(), false);
-        }
-        let p = self.make(k, true, entry, entry, Some(&self.layout), cache);
-        (self.passes.lock().unwrap().entry(key).or_insert(p).clone(), true)
+        shared_pipeline(&self.passes, key, || self.make(k, true, entry, entry, Some(&self.layout), cache))
     }
 
     /// The translucency pass's pipelines for `k`, and whether they were made now.
@@ -912,12 +918,16 @@ impl Kernel {
         }
         // (Functions from a package built before the kernel was WESL, as WESL reads them: `legacy_wgsl`.)
         let (functions, volume_functions, geometry_functions) = (legacy_wgsl(functions), legacy_wgsl(volume_functions), legacy_wgsl(geometry_functions));
+        Self::from_sources(features(scene), functions, volume_functions, geometry_functions, A_DEFAULT)
+    }
+
+    pub(super) fn from_sources(features: u32, functions: String, volume_functions: String, geometry_functions: String, approx: u32) -> Self {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         functions.hash(&mut h);
         volume_functions.hash(&mut h);
         geometry_functions.hash(&mut h);
-        Kernel { features: features(scene), functions, volume_functions, geometry_functions, hash: h.finish(), approx: A_DEFAULT }
+        Kernel { features, functions, volume_functions, geometry_functions, hash: h.finish(), approx }
     }
 }
 

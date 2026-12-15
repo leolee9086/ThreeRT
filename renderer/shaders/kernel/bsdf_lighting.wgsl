@@ -572,7 +572,8 @@ fn sky_mis(d: vec3<f32>, pdf: f32) -> vec3<f32> {
 }
 fn sky_mis_from(d: vec3<f32>, pdf: f32, origin: vec4<f32>) -> vec3<f32> {
     // three.js scene.background: what camera rays (and paths bent straight through glass) see where nothing is.
-    if (has(F_BACKGROUND) && pdf <= 0.0) { return P.background.rgb; }
+    // 正值是纯色背景；零和负值分别代表原始天球与相机曝光补偿。
+    if (P.background.w > 0.0 && pdf <= 0.0) { return P.background.rgb; }
     var wgt = 1.0;
     if (pdf > 0.0 && P.counts2.y != 0u) {
         var p_env = env_pdf(d);

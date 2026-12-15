@@ -570,7 +570,7 @@ pub struct CameraData {
 #[derive(Clone, Debug)]
 pub struct EnvSettings {
     pub fog: Option<desc::Fog>,
-    /// three.js `scene.background` (`desc::Environment::background`): the kernel's F_BACKGROUND, `Params::background`.
+    /// three.js `scene.background`: `Params::background.w` selects the backdrop at frame time.
     pub background: Option<[f32; 3]>,
     /// The sky's aerial perspective (`aerial_params`): the kernel's F_AERIAL, `Params::aerial`.
     pub aerial: [f32; 4],
@@ -598,7 +598,7 @@ impl EnvSettings {
 
     /// The kernel features they ask for (`gpu::environment_features`).
     pub fn features(&self) -> u32 {
-        crate::gpu::environment_features(self.fog.as_ref(), self.background.is_some(), self.aerial)
+        crate::gpu::environment_features(self.fog.as_ref(), self.aerial)
     }
 }
 

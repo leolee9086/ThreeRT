@@ -945,7 +945,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var flight_limit = INF;
         var absorption = vec3<f32>(0.0);
         var sc = vec4<f32>(0.0);
-        if (has(F_INTERIOR) && interiors.count > 0u) {
+        @if(solid_interior) if (interiors.count > 0u) {
             let layer = interior_top(interiors);
             // 内部段（包括全反射）用补偿轮盘终止，不能耗尽普通表面的反弹额度。
             // 逆向辐亮度在入射时乘了 1/n²；用还原后的权重判定生存率，不把折射当吸收。
@@ -1001,7 +1001,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 hit = c.seen;
             }
-        } else if (has(F_INTERIOR) && (interiors.count > 0u || segment_min > 0.0)) {
+        } else {
+        @if(!solid_interior) { hit = trace_segment(o, d, depth == 0u); }
+        @if(solid_interior) if (interiors.count > 0u || segment_min > 0.0) {
             // 比自交区间还短的自由程仍是真实碰撞，不能提交反向区间。
             @if(hwrt) {
                 if (segment_min == 0.0 || has(F_MASKED) || has(F_IGLASS) || has(F_PROC) || rays_off) {
@@ -1073,7 +1075,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             hit = trace_segment(o, d, depth == 0u);
         }
-        if (has(F_INTERIOR) && interiors.count > 0u) {
+        }
+        @if(solid_interior) if (interiors.count > 0u) {
             let collision = hit.tri == 0xffffffffu;
             if (collision && flight_limit == INF) { break; }
             let flight = interior_event(absorption,sc.xyz,select(hit.t,flight_limit,collision),collision);
@@ -1216,7 +1219,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             rough0 = s.roughness;
         }
         if (depth == 1u && spec_lobe) { spec_t = hit.t; }
-        if (has(F_INTERIOR) && s.optical_id != 0u) {
+        @if(solid_interior) if (s.optical_id != 0u) {
             let m = material_at(s.optical_id-1u);
             let layer = InteriorLayer(s.optical_object,s.optical_id,u32(m.mp[5].w),m.layer.y);
             var edge = interior_cross(interiors,layer,s.front);

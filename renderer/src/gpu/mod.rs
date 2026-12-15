@@ -214,7 +214,7 @@ pub struct Params {
     pub procs: [u32; 4],
     /// The sky's aerial perspective (F_AERIAL; `scene::aerial_params`): density multiple, Rayleigh scale, Mie scale, -.
     pub aerial: [f32; 4],
-    /// three.js `scene.background` (F_BACKGROUND): its radiance, 1.
+    /// 正 w 为纯色背景，零为天球，负值编码天球曝光增益。
     pub background: [f32; 4],
     /// The live light tiles (pathtrace.wgsl "Light tiles"; live/frame.rs): 1 with the last frame's lists (0: none
     /// this frame), tiles a row, the grid's offset when they were built (x | y << 16), candidates a
@@ -690,7 +690,7 @@ pub const F_PROC: u32 = 262144;
 pub const F_TINT: u32 = 524288;
 /// three.js MeshBasicMaterial (`scene::MAT_UNLIT`): seen by camera rays, lit by nothing, lighting nothing.
 pub const F_UNLIT: u32 = 1 << 20;
-/// three.js `scene.background`: camera rays that miss see `Params::background`.
+/// 保留旧位号供特性掩码兼容；背景现在由帧参数选择。
 pub const F_BACKGROUND: u32 = 1 << 21;
 /// three.js `vertexColors` (`scene::tri_colors`): a colour per triangle vertex multiplies the base colour.
 pub const F_VCOLOR: u32 = 1 << 22;
@@ -728,7 +728,8 @@ fn light_tiles_of(var: Option<&str>, android: bool) -> bool {
 /// Local lights the kernel sums exactly (pathtrace.wgsl `RIS_EXACT`; the test below holds the two together).
 pub const RIS_EXACT: usize = 8;
 /// The features that change the kernel's source (an `@if` flag) rather than switch code in it (`FEAT`).
-pub const F_SOURCE: u32 = F_UNITS;
+// 普通场景不向驱动提交嵌套介质循环及其额外的硬件光线查询。
+pub const F_SOURCE: u32 = F_UNITS | F_INTERIOR;
 /// Software traversal's units (units.rs; shaders/trace_units.wgsl): the walk of a scene's instances, spliced into
 /// the software traversal (F_SOURCE). Never with hardware traversal.
 pub const F_UNITS: u32 = 1 << 26;
@@ -752,10 +753,9 @@ impl Params {
     }
 }
 
-/// Kernel features of the environment, which edits change: fog (F_FOG, with lit scattering F_VOLUME), a background
-/// (F_BACKGROUND), the sky's aerial perspective (F_AERIAL; `aerial`: `Params::aerial`).
-pub fn environment_features(fog: Option<&crate::desc::Fog>, background: bool, aerial: [f32; 4]) -> u32 {
-    let mut f = if background { F_BACKGROUND } else { 0 } | if aerial[0] > 0.0 { F_AERIAL } else { 0 };
+/// 背景显隐随帧参数切换，不再为它重编译整套管线。
+pub fn environment_features(fog: Option<&crate::desc::Fog>, aerial: [f32; 4]) -> u32 {
+    let mut f = if aerial[0] > 0.0 { F_AERIAL } else { 0 };
     if let Some(fog) = fog.filter(|fog| fog.density > 0.0) {
         f |= F_FOG | if fog.volumetric.as_ref().is_some_and(|v| v.scattering > 0.0) { F_VOLUME } else { 0 };
     }
@@ -1203,9 +1203,31 @@ impl Gpu {
     /// Whether what a live frame asks of kernel `k` is made: its `main`, the passes named, and the translucency
     /// pass's pipelines if `translucent`.
     pub fn kernel_ready(&self, k: &Kernel, passes: &[&'static str], translucent: bool) -> bool {
-        self.pipelines.lock().unwrap().contains_key(&(k.features, k.hash, true, k.approx_of(true)))
-            && passes.iter().all(|e| self.kernel_passes.lock().unwrap().contains_key(&(k.features, k.hash, *e, k.approx)))
+        self.pipelines.lock().unwrap().get(&(k.features, k.hash, true, k.approx_of(true))).is_some_and(|p| p.get().is_some())
+            && passes.iter().all(|e| self.kernel_passes.lock().unwrap().get(&(k.features, k.hash, *e, k.approx)).is_some_and(|p| p.get().is_some()))
             && (!translucent || self.tl_pipelines.lock().unwrap().contains_key(&(k.features, k.hash, true, k.approx_of(true))))
+    }
+
+    /// 设备级预备，不依赖模型。两个工作线程分别负责普通实例和带贴图实例。
+    /// 返回的工作由宿主放到后台，生命周期与设备缓存绑定，不持有视口或场景。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare_viewport(&self) -> impl FnOnce() + Send + use<> {
+        let (maker, cache, approx) = (self.maker(), self.pipeline_cache.clone(), self.approx);
+        let mut passes = vec!["first_hit", "direct"];
+        if self.is_native_tier() { passes.extend(["direct_temporal", "indirect_temporal", "indirect_spatial"]); }
+        if !self.merged { passes.push("finish"); }
+        move || std::thread::scope(|scope| {
+            for features in [F_INST, F_INST | F_TEX] {
+                let (maker, cache, passes) = (&maker, &cache, &passes);
+                scope.spawn(move || {
+                    let _batch = cache.as_ref().map(|c| c.batch());
+                    let compiled = cache.as_ref().map(|c| c.for_pipeline());
+                    let k = Kernel::from_sources(features, String::new(), String::new(), String::new(), approx);
+                    maker.pipeline(&k, true, compiled);
+                    for entry in passes { maker.pass(&k, entry, compiled); }
+                });
+            }
+        })
     }
 
     /// Makes what `kernel_ready` asks of `k` on another thread, each pipeline on one of its own (a driver compiles a
