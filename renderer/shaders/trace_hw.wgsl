@@ -25,12 +25,10 @@
     // on Metal when every ray's cutouts went through it and their hits were confirmed by `alpha_pass`, see below;
     // for these rays, on the sections with maps alone, two offline renders of Bistro agree in all but 2 of 921,600
     // pixels and with the same rays stepped in order in all but 0.2 %, their mean within 1e-5.)
-    @if(!cutout_lite) if (mode == TRACE_ANY_OPAQUE && !solid && has(F_MASKED)) {
-        map_hole = false;
-        let h = trace_opaque(o, d, tmin, tmax_in, mask, true, true);
-        if (h.tri == 0xffffffffu && map_hole) { shadow_hole = true; }
-        return h;
-    }
+    @if(!cutout_lite) let by_maps = mode == TRACE_ANY_OPAQUE && !solid && has(F_MASKED);
+    @if(cutout_lite) let by_maps = false;
+    if (by_maps) { map_hole = false; }
+    let single = plain || by_maps;
     // Alpha-cutout triangles: every query forces opacity, and a cutout hit that fails its alpha test is stepped
     // through. The ray query's own candidate loop (non-opaque traversal) lost hits on Metal: ~0.1 % of rays near
     // cutout foliage missed even the opaque ground behind it or found it unlit (black pixels on the ground; the
@@ -65,8 +63,12 @@
     var t0 = 0.0;
     var hole = false;
     for (var k = 0u; k < steps + u32(any); k++) {
-        let h = trace_opaque(select(o + d * t0, o, plain), d, select(max(tmin - t0, 0.0), tmin, plain), tmax_in - t0, mask, first, false);
-        if (plain) { return h; }
+        // 遮罩图走原始区间，第一次就返回；仅有序模式逐步缩短区间。
+        let h = trace_opaque(select(o + d * t0, o, single), d, select(max(tmin - t0, 0.0), tmin, single), tmax_in - t0, mask, first, by_maps);
+        if (single) {
+            if (by_maps && h.tri == 0xffffffffu && map_hole) { shadow_hole = true; }
+            return h;
+        }
         if (h.tri == 0xffffffffu) {
             // (A shadow ray comes here in order only past a cutout that let it through, `shadow_hole`, or past glass.)
             if (any && !first && hole) { shadow_hole = true; }

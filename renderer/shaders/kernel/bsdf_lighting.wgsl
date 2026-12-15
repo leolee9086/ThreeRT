@@ -1343,8 +1343,12 @@ fn sample_sky_light(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, cache_gat
     if (any(f > vec3<f32>(0.0))) {
         let pdf_e = surface_env_pdf(s.p, l);
         if (pdf_e > 0.0) {
-            if (fast_bounce_on()) {
-                var rad_e = env_radiance(l);
+            // 快速模式需要先取得辐亮度做轮盘；普通模式仍只在可见时读环境。
+            // 共用一次遮挡遍历，MIS 必须在它写入 shadow_hole 之后求值。
+            let fast = fast_bounce_on();
+            var rad_e: vec3<f32>;
+            if (fast) {
+                rad_e = env_radiance(l);
                 if (all(rad_e <= vec3<f32>(0.0))) { return vec3<f32>(0.0); }
                 let w_ub = select(power_heuristic(pdf_e, pdf_bsdf(s, lb, v, l)), 1.0, nee_alone || has(F_MASKED) || (cache_gather && has(F_GLASS)));
                 let ub = rad_e * f * (w_ub / pdf_e);
@@ -1355,12 +1359,12 @@ fn sample_sky_light(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, cache_gat
                     if (rng1(rng_sub(rng_dim(D_ENV_VIS), 0x71u)) > q_e) { return vec3<f32>(0.0); }
                     rad_e /= q_e;
                 }
-                let vis = sky_tr(light_origin(s, o, l), l, rng_dim(D_ENV_VIS));
-                if (any(vis > vec3<f32>(0.0))) { return rad_e * f * sky_sample_weight(cache_gather, o, pdf_e, s, lb, v, l) / pdf_e * tr3(vis); }
-                return vec3<f32>(0.0);
             }
             let vis = sky_tr(light_origin(s, o, l), l, rng_dim(D_ENV_VIS));
-            if (any(vis > vec3<f32>(0.0))) { return env_radiance(l) * f * sky_sample_weight(cache_gather, o, pdf_e, s, lb, v, l) / pdf_e * tr3(vis); }
+            if (any(vis > vec3<f32>(0.0))) {
+                if (!fast) { rad_e = env_radiance(l); }
+                return rad_e * f * sky_sample_weight(cache_gather, o, pdf_e, s, lb, v, l) / pdf_e * tr3(vis);
+            }
         }
     }
     return vec3<f32>(0.0);

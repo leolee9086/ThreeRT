@@ -30,6 +30,14 @@ fn fixed_view_call_sites() {
     visit(&train.body, &mut calls, 1);
     let direct = functions.iter().position(|f| f.name.as_deref() == Some("direct_light")).unwrap();
     assert_eq!(calls[direct], 1);
+    // 只限制重复调用点，不限制阴影内按实际交点进行的多层遍历。
+    for (caller, callee) in [("sample_sky_light", "sky_tr"), ("trace_interval", "trace_opaque")] {
+        let f = functions.iter().find(|f| f.name.as_deref() == Some(caller)).unwrap();
+        calls.fill(0);
+        visit(&f.body, &mut calls, 1);
+        let idx = functions.iter().position(|f| f.name.as_deref() == Some(callee)).unwrap();
+        assert_eq!(calls[idx], 1, "{caller} -> {callee}");
+    }
     for name in ["first_hit", "direct", "media_train", "main", "finish"] {
         let entry = module.entry_points.iter().find(|e| e.name == name).unwrap();
         let mut counts = vec![0u64; functions.len()];
