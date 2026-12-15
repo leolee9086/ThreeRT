@@ -965,17 +965,24 @@ fn draw_local_ris(s: Surface, v: vec3<f32>, x: vec3<f32>, vol: bool, first: u32,
 }
 
 fn shade_local_sample(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, vol: bool, d: vec3<f32>, idx: u32, ls: LS, w_final: f32, rd: u32) -> ShadeOut {
+    return shade_local(s, lb, v, o, vol, d, idx, ls, w_final, rng_sub(rd, 0xffffffffu), true);
+}
+
+fn shade_local(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, vol: bool, d: vec3<f32>, idx: u32, ls: LS, w_final: f32, vis_dim: u32, resampled: bool) -> ShadeOut {
     if (!(w_final > 0.0)) { return ShadeOut(vec3<f32>(0.0), false); }
     let li = light_at(idx);
+    var f: vec3<f32>;
     var c: vec3<f32>;
-    if (vol) { c = ls.c * hg_phase(P.vol.y, dot(ls.l, d)) * li.x.x; } else { c = ls.c * eval_bsdf_k(s, lb, v, ls.l, li.x.y); }
-    if (any(c > vec3<f32>(0.0))) {
-        let vis = light_vis(li.ext.w >= 0.5, light_origin(s, o, ls.l), ls.sl, ls.dist * 0.999, rng_sub(rd, 0xffffffffu));
+    if (vol) { c = ls.c * hg_phase(P.vol.y, dot(ls.l, d)) * li.x.x; }
+    else { f = eval_bsdf_k(s, lb, v, ls.l, li.x.y); c = ls.c * f; }
+    // 精确逐灯按 BSDF 判定，重采样按实际贡献判定；只有后者写灯砖反馈。
+    if (any(select(f, c, resampled) > vec3<f32>(0.0))) {
+        let vis = light_vis(li.ext.w >= 0.5, light_origin(s, o, ls.l), ls.sl, ls.dist * 0.999, vis_dim);
         if (any(vis > vec3<f32>(0.0))) {
             let r = c * tr3(vis) * w_final;
             if (!vol) { dl_spec += r * split_frac; }
             // The light tiles' report: the light the camera hit's ray found.
-            if (has(F_LISTS) && !vol && cur_depth == 0u) { lt_fb = idx; }
+            if (resampled && has(F_LISTS) && !vol && cur_depth == 0u) { lt_fb = idx; }
             return ShadeOut(r, true);
         }
     }
@@ -987,53 +994,47 @@ fn local_lights(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, x: vec3<f32>,
     let nl = P.counts.x - nd;
     if (nl == 0u) { return vec3<f32>(0.0); }
     var sum = vec3<f32>(0.0);
-    var first = nd;
-    var count = nl;
+    // 精确灯在前，其余灯只在末尾抽取一次。两个阶段共用同一处阴影求交。
+    var end = nd;
     if (!vol && (seen_directly() || nl <= RIS_EXACT)) {
         let ns = P.counts2.w;
-        let n_sh = P.counts.x - ns;
-        let end = select(ns, P.counts.x, n_sh <= RIS_EXACT || nl <= RIS_EXACT);
-        // In groups of LIGHT_GROUP (spatially sorted; a sphere holding all their light per group: lib.rs
-        // light_groups): a group x is outside of is skipped whole.
-        // (Not for the pass that takes the resampled lights alone: `dl_part`.)
-        var i = select(nd, end, dl_part == DL_SAMPLED);
-        loop {
-            if (i >= end) { break; }
-            let gs = light_group_at((i - nd) / LIGHT_GROUP);
-            let gend = min(i + LIGHT_GROUP, end);
-            if (distance(x, gs.xyz) > gs.w) {
-                i = gend;
-                continue;
-            }
-            for (; i < gend; i++) {
-                let li = light_at(i);
-                // Cheap rejects before sampling the light: black (off, or hidden), beyond its attenuation range (the
-                // window is zero there), or entirely behind the surface.
-                if (all(li.color.rgb <= vec3<f32>(0.0))) { continue; }
-                let dc = li.pos.xyz - x;
-                let reach = li.color.w + select(li.dir.w, length(li.ext.xyz) + li.dir.w, u32(li.pos.w) == 3u);
-                if (li.color.w > 0.0 && dot(dc, dc) > reach * reach) { continue; }
-                if (u32(li.pos.w) != 3u && dot(dc, s.ng) < -li.dir.w && !two_sided(lb)) { continue; } // eval_bsdf rejects it anyway
-                let ls = local_light(li, x, rng2(rng_sub(rd, i)));
-                if (all(ls.c <= vec3<f32>(0.0))) { continue; }
-                let f = eval_bsdf_k(s, lb, v, ls.l, li.x.y);
-                if (any(f > vec3<f32>(0.0))) {
-                    let vis = light_vis(li.ext.w >= 0.5, light_origin(s, o, ls.l), ls.sl, ls.dist * 0.999, rng_sub(rd ^ 0x40000000u, i));
-                    if (any(vis > vec3<f32>(0.0))) {
-                        sum += ls.c * f * tr3(vis);
-                        dl_spec += ls.c * f * tr3(vis) * split_frac;
-                    }
-                }
-            }
-        }
-        if (end == P.counts.x) { return sum; }
-        first = ns;
-        count = n_sh;
+        end = select(ns, P.counts.x, P.counts.x - ns <= RIS_EXACT || nl <= RIS_EXACT);
     }
-    if (dl_part == DL_REST) { return sum; }
-    let cand = draw_local_ris(s, v, x, vol, first, count, select(3u, RIS_M, seen_directly()), false, two_sided(lb), rd);
-    if (cand.ph > 0.0 && cand.w > 0.0) {
-        sum += shade_local_sample(s, lb, v, o, vol, d, cand.idx, cand.ls, cand.w, rd).rgb;
+    var i = select(nd, end, dl_part == DL_SAMPLED);
+    var group_end = i;
+    loop {
+        let ris = i >= end;
+        var idx = i;
+        var ls: LS;
+        var weight = 1.0;
+        var dim: u32;
+        if (ris) {
+            if (end == P.counts.x || dl_part == DL_REST) { break; }
+            let cand = draw_local_ris(s, v, x, vol, end, P.counts.x - end, select(3u, RIS_M, seen_directly()), false, two_sided(lb), rd);
+            if (!(cand.ph > 0.0 && cand.w > 0.0)) { break; }
+            idx = cand.idx;
+            ls = cand.ls;
+            weight = cand.w;
+            dim = rng_sub(rd, 0xffffffffu);
+        } else {
+            if (i == group_end) {
+                let gs = light_group_at((i - nd) / LIGHT_GROUP);
+                group_end = min(i + LIGHT_GROUP, end);
+                if (distance(x, gs.xyz) > gs.w) { i = group_end; continue; }
+            }
+            i++;
+            let li = light_at(idx);
+            if (all(li.color.rgb <= vec3<f32>(0.0))) { continue; }
+            let dc = li.pos.xyz - x;
+            let reach = li.color.w + select(li.dir.w, length(li.ext.xyz) + li.dir.w, u32(li.pos.w) == 3u);
+            if (li.color.w > 0.0 && dot(dc, dc) > reach * reach) { continue; }
+            if (u32(li.pos.w) != 3u && dot(dc, s.ng) < -li.dir.w && !two_sided(lb)) { continue; }
+            ls = local_light(li, x, rng2(rng_sub(rd, idx)));
+            if (all(ls.c <= vec3<f32>(0.0))) { continue; }
+            dim = rng_sub(rd ^ 0x40000000u, idx);
+        }
+        sum += shade_local(s, lb, v, o, vol, d, idx, ls, weight, dim, ris).rgb;
+        if (ris) { break; }
     }
     return sum;
 }
@@ -1206,6 +1207,20 @@ fn shade_emitter_sample(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, es: E
         }
     }
     return ShadeOut(vec3<f32>(0.0), false);
+}
+
+// 两个直接光入口只在候选预算上不同。先决定预算，避免为同一 RIS 遍历生成三份调用树。
+// 灯树即使给出零预算也沿用原来的 RIS 语义，不以预算值判定是否改走 CDF。
+fn direct_emitter(o: vec3<f32>, ne: vec3<f32>, s: Surface, lb: Lobes, v: vec3<f32>, full_budget: bool) -> ES {
+    var count = 2u;
+    if (lt_on()) {
+        count = select(1u, u32(P.ltree.w), full_budget);
+    } else if (seen_directly()) {
+        count = select(EMIT_RIS_M / 2u, EMIT_RIS_M, full_budget);
+    } else if (!(P.light_lod.w > 0.0)) {
+        return sample_emitter(o, ne, rng_dim(D_EMIT));
+    }
+    return sample_emitter_ris(o, ne, count, s, lb, v, rng_dim(D_EMIT));
 }
 
 fn sample_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, v: vec3<f32>, rd: u32) -> ES {
@@ -1439,9 +1454,7 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     @if(light_pick) if (!take_emit) { emitters = 0u; }
     if (dl_part == DL_REST) { emitters = 0u; }
     if (emitters > 0u) {
-        var es: ES;
-        // With the light tree its candidates are already near the point: P.ltree.y of them at camera hits, one elsewhere.
-        if (lt_on()) { es = sample_emitter_ris(o, ne, select(1u, u32(P.ltree.w), cur_depth == 0u), s, lb, v, rng_dim(D_EMIT)); } else if (seen_directly()) { es = sample_emitter_ris(o, ne, select(EMIT_RIS_M / 2u, EMIT_RIS_M, cur_depth == 0u), s, lb, v, rng_dim(D_EMIT)); } else if (P.light_lod.w > 0.0) { es = sample_emitter_ris(o, ne, 2u, s, lb, v, rng_dim(D_EMIT)); } else { es = sample_emitter(o, ne, rng_dim(D_EMIT)); }
+        let es = direct_emitter(o, ne, s, lb, v, cur_depth == 0u);
         if (es.pdf_w > 0.0) {
             let f = eval_bsdf(s, lb, v, es.l);
             if (any(f > vec3<f32>(0.0))) {
@@ -1483,8 +1496,7 @@ fn direct_light_sampled(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     mis_x = o;
     mis_n = ne;
     if (emitters_on() && P.counts.y > 0u) {
-        var es: ES;
-        if (lt_on()) { es = sample_emitter_ris(o, ne, u32(P.ltree.w), s, lb, v, rng_dim(D_EMIT)); } else if (seen_directly()) { es = sample_emitter_ris(o, ne, EMIT_RIS_M, s, lb, v, rng_dim(D_EMIT)); } else if (P.light_lod.w > 0.0) { es = sample_emitter_ris(o, ne, 2u, s, lb, v, rng_dim(D_EMIT)); } else { es = sample_emitter(o, ne, rng_dim(D_EMIT)); }
+        let es = direct_emitter(o, ne, s, lb, v, true);
         if (es.pdf_w > 0.0) {
             let f = eval_bsdf(s, lb, v, es.l);
             if (any(f > vec3<f32>(0.0))) {
