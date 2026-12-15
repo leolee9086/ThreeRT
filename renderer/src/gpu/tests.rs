@@ -24,6 +24,12 @@ fn fixed_view_call_sites() {
     let source = kernel_wgsl(&kernel_template(), &v);
     let module = naga::front::wgsl::parse_str(&source).unwrap();
     let functions: Vec<_> = module.functions.iter().map(|(_, f)| f).collect();
+    // 冷尾不能再复制完整的直接光与透明阴影调用树。
+    let train = functions.iter().find(|f| f.name.as_deref() == Some("cache_train")).unwrap();
+    let mut calls = vec![0; functions.len()];
+    visit(&train.body, &mut calls, 1);
+    let direct = functions.iter().position(|f| f.name.as_deref() == Some("direct_light")).unwrap();
+    assert_eq!(calls[direct], 1);
     for name in ["first_hit", "direct", "media_train", "main", "finish"] {
         let entry = module.entry_points.iter().find(|e| e.name == name).unwrap();
         let mut counts = vec![0u64; functions.len()];

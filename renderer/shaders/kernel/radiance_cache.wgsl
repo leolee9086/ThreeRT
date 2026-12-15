@@ -536,14 +536,14 @@ fn cache_commit_vtx(vx: TrainVtx, valid_v: bool, adapt: bool, e_in: vec3<f32>) -
         ind_e = max(e - vx.direct, vec3<f32>(0.0));
         px = vx.prox;
     }
-    cache_add_prox(select(0xffffffffu, vx.slot, valid_v), e, ind_e, px);
-    if (adapt) {
-        cache_add_prox(select(0xffffffffu, vx.sub1, valid_v), e, ind_e, px);
-        cache_add_prox(select(0xffffffffu, vx.sub2, valid_v), e, ind_e, px);
-        cache_add_prox(select(0xffffffffu, vx.coarse1, valid_v), e, ind_e, px * 0.5);
+    // 顺序与原来的六次写回一致。每个槽仍以自身索引派生舍入维度，
+    // 无效槽仍进入子组归并；仅统一跳过非自适应模式下的三个细分槽。
+    let slots = array<u32, 6>(vx.slot, vx.sub1, vx.sub2, vx.coarse1, vx.c2, vx.c4);
+    for (var j = 0u; j < 6u; j++) {
+        if (!adapt && j > 0u && j < 4u) { continue; }
+        let proximity = select(select(px, px * 0.5, j == 3u), 0.0, j >= 4u);
+        cache_add_prox(select(0xffffffffu, slots[j], valid_v), e, ind_e, proximity);
     }
-    cache_add_prox(select(0xffffffffu, vx.c2, valid_v), e, ind_e, 0.0);
-    cache_add_prox(select(0xffffffffu, vx.c4, valid_v), e, ind_e, 0.0);
     return e;
 }
 
@@ -562,30 +562,40 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
     var cone = cone0;
     var tail = vec3<f32>(0.0);
     var n = 0u;
-    for (var k = 0u; k < depth; k++) {
+    // 冷尾只求一次直接光，不是额外的训练顶点。它复用循环内的灯光与阴影遍历，
+    // 不申请槽位、不采样 BSDF、不增加 n；2 + depth 正好是上一段命中时的 3 + k。
+    for (var k = 0u; k <= depth; k++) {
         cur_depth = 2u + k;
         let v = -d;
-        let lvl0 = i32(floor(cache_raw_lvl(s.p)));
-        let cell0 = exp2(f32(lvl0));
-        let sl = cache_find(cache_key_lvl(s.p, s.ng, lvl0), insert);
-        var prev_prox = 0.0;
-        if (adapt && sl != 0xffffffffu) {
-            prev_prox = cache_decode_prox(cache_val_load(sl * 2u + 1u).w);
+        let terminal = k == depth;
+        var vx: TrainVtx;
+        var cell0 = 0.0;
+        if (!terminal) {
+            let lvl0 = i32(floor(cache_raw_lvl(s.p)));
+            cell0 = exp2(f32(lvl0));
+            let sl = cache_find(cache_key_lvl(s.p, s.ng, lvl0), insert);
+            var prev_prox = 0.0;
+            if (adapt && sl != 0xffffffffu) {
+                prev_prox = cache_decode_prox(cache_val_load(sl * 2u + 1u).w);
+            }
+            // Crevice subdivision depends strictly on prior-frame `prev_prox` (never the current ray's `hit.t`) so sky-escape
+            // and close-wall rays enter sub-voxels with identical probability (zero selection bias).
+            let sb1 = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 - 1), insert), adapt && prev_prox > 0.10);
+            let sb2 = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 - 2), insert), adapt && prev_prox > 0.32);
+            let cr1 = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 1), insert), adapt);
+            let cr2 = cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 2), insert);
+            let cr4 = cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 4), insert);
+            vx = TrainVtx(sl, sb1, sb2, cr1, cr2, cr4, 0.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
         }
-        // Crevice subdivision depends strictly on prior-frame `prev_prox` (never the current ray's `hit.t`) so sky-escape
-        // and close-wall rays enter sub-voxels with identical probability (zero selection bias).
-        let sb1 = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 - 1), insert), adapt && prev_prox > 0.10);
-        let sb2 = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 - 2), insert), adapt && prev_prox > 0.32);
-        let cr1 = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 1), insert), adapt);
-        let cr2 = cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 2), insert);
-        let cr4 = cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 4), insert);
-        // `direct`: the lights' samples (not the sky's): what a surface seen in a reflection takes afresh.
-        lights_only = true;
+        lights_only = !terminal;
+        nee_alone = terminal;
         var g = direct_light(s, wl, v);
+        nee_alone = false;
         lights_only = false;
-        let dir_k = g;
+        if (terminal) { tail = g; break; }
+        vx.direct = g;
         if (env_sampled()) { g += sample_sky_light(s, wl, v, offset_origin(s.p, s.ng), true); }
-        var vx = TrainVtx(sl, sb1, sb2, cr1, cr2, cr4, 0.0, dir_k, g, vec3<f32>(0.0));
+        vx.gather = g;
         n = k + 1u;
         let l = sample_bsdf(s, wl, v);
         let pdf = pdf_bsdf(s, wl, v, l);
@@ -645,18 +655,19 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
             let c = cache_lookup(s2, false, cone.x, fast_bounce_on(), 0x40000010u + k);
             if (c.w >= CACHE_WARM) {
                 tail = c.rgb;
-            } else {
-                nee_alone = true;
-                tail = direct_light(s2, wl, -l);
-                nee_alone = false;
+                break;
             }
-            break;
         }
         s = s2;
         d = l;
     }
-    var e = cache_commit_vtx(vtx1, n >= 2u, adapt, tail);
-    e = cache_commit_vtx(vtx0, n >= 1u, adapt, e);
+    // 必须先回传远端辐亮度；不要把两次提交展开成两棵子组原子写回树。
+    var e = tail;
+    for (var i = 2u; i > 0u; i--) {
+        var vertex = vtx0;
+        if (i == 2u) { vertex = vtx1; }
+        e = cache_commit_vtx(vertex, n >= i, adapt, e);
+    }
     return Fresh(e, min(vtx0.direct, e));
 }
 
