@@ -74,7 +74,7 @@ fn proc_box(rec: u32, prim: u32, o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax: f3
     let b = pword(info.x + 1u) + prim * 6u;
     gdata_first = pword(info.x + 2u);
     gdata_count = pword(info.x + 11u);
-    let g = geometry_function(info.z, GIn(o, d, tmin, tmax, prim, proc_vec(b), proc_vec(b + 3u), gdata_first, gdata_count, object_at(info.y * OBJECT_STRIDE + 2u), P.time.x));
+    let g = geometry_function(info.z, GIn(o, d, tmin, tmax, prim, proc_vec(b), proc_vec(b + 3u), gdata_first, gdata_count, object_at(info.y * object_stride() + 2u), P.time.x));
     if (!(g.t > tmin && g.t < tmax)) { return GOut(-1.0, g.normal, 0u, g.attr); }
     return g;
 }
@@ -625,10 +625,11 @@ fn object_of(a: TriAttr) -> u32 { return bitcast<u32>(a.x.y); }
 // vec4s per object (scene.rs OBJECT_STRIDE): (pivot, power), (bounds size, time of the last power edit), per-instance
 // data (`MatIn.custom`).
 override OBJECT_STRIDE: u32 = select(3u, 4u, (FEAT & F_TINT) != 0u);
+fn object_stride() -> u32 { return select(3u, 4u, has(F_TINT)); }
 // An instanced object's instance colour (three.js `instanceColor`), white for every other object.
-fn obj_tint(oi: u32) -> vec3<f32> { return object_at(oi * OBJECT_STRIDE + 3u).rgb; }
+fn obj_tint(oi: u32) -> vec3<f32> { return object_at(oi * object_stride() + 3u).rgb; }
 // Instance power (UE material "Power", scripts animate it): scales the emission of everything the node draws.
-fn obj_power(a: TriAttr) -> f32 { return object_at(object_of(a) * OBJECT_STRIDE).w; }
+fn obj_power(a: TriAttr) -> f32 { return object_at(object_of(a) * object_stride()).w; }
 
 // Inputs at a point of triangle ti (barycentrics u, v) for material functions outside full shading (alpha, NEE).
 // `inst`: the instance the triangle is placed by (as `surface` places it); `part`: as a hit's. (By F_IFUNC, not by
@@ -659,9 +660,9 @@ fn mat_in_at(ti: u32, inst: u32, part: u32, u: f32, v: f32, view: vec3<f32>, lod
     let tw = hit_tangent(td, placed, u, v);
     let t = normalize(tw.xyz - n * dot(n, tw.xyz) + vec3<f32>(1e-9));
     let oi = object_of(a);
-    return MatIn(p, n, ng, t, cross(n, t) * tw.w, mesh_uv(a, m, u, v), mesh_lod(mesh_density(e1, e2, a, m), 1.0, 1.0), view, object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz,
-                 P.time.x, P.time.y, P.time.z, lod, cur_depth, object_at(oi * OBJECT_STRIDE).w, cur_depth == 0u || mirror_path,
-                 object_at(oi * OBJECT_STRIDE + 2u));
+    return MatIn(p, n, ng, t, cross(n, t) * tw.w, mesh_uv(a, m, u, v), mesh_lod(mesh_density(e1, e2, a, m), 1.0, 1.0), view, object_at(oi * object_stride()).xyz, object_at(oi * object_stride() + 1u).xyz,
+                 P.time.x, P.time.y, P.time.z, lod, cur_depth, object_at(oi * object_stride()).w, cur_depth == 0u || mirror_path,
+                 object_at(oi * object_stride() + 2u));
 }
 
 // three.js `toneMapped: false` (MAT_NO_TONEMAP): what such a material shows is a display value, so where the camera
@@ -882,7 +883,7 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     if (fast_sec) {
         s.anim = false;
     } else {
-        s.anim = P.time.x - object_at(object_of(a) * OBJECT_STRIDE + 1u).w < 0.5;
+        s.anim = P.time.x - object_at(object_of(a) * object_stride() + 1u).w < 0.5;
     }
     // Detail that only matters where it is seen directly or in mirror-like reflections (puddles, glass, chrome).
     var nvar_a2 = 0.0;
@@ -920,9 +921,9 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         }
         let nv = normalize(a.n0.xyz * w + a.n1.xyz * h.u + a.n2.xyz * h.v) * select(-1.0, 1.0, front || dot(a.n0.xyz, ng) > 0.0);
         let i = MatIn(p, select(-nv, nv, dot(nv, ng) >= 0.0), ng, t, b, mesh_uv(a, m, h.u, h.v), mesh_lod(density, 1.0, 1.0), -d,
-                      object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz, P.time.x, P.time.y, P.time.z,
-                      log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)) + select(0.0, 2.5, fast_sec), cur_depth, object_at(oi * OBJECT_STRIDE).w, near,
-                      object_at(oi * OBJECT_STRIDE + 2u));
+                      object_at(oi * object_stride()).xyz, object_at(oi * object_stride() + 1u).xyz, P.time.x, P.time.y, P.time.z,
+                      log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)) + select(0.0, 2.5, fast_sec), cur_depth, object_at(oi * object_stride()).w, near,
+                      object_at(oi * object_stride() + 2u));
         let r = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, s.emissive, n, m.base_color.a, false));
         base = r.base;
         rough = r.roughness;
@@ -993,15 +994,15 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     var rough = m.params.y;
     var metal = m.params.x;
     var spec = m.params.z;
-    s.emissive = m.emissive.rgb * object_at(oi * OBJECT_STRIDE).w;
-    s.anim = P.time.x - object_at(oi * OBJECT_STRIDE + 1u).w < 0.5;
+    s.emissive = m.emissive.rgb * object_at(oi * object_stride()).w;
+    s.anim = P.time.x - object_at(oi * object_stride() + 1u).w < 0.5;
     if (has(F_FUNC) && m.tex1.w > 0) {
         let near = cur_depth == 0u || mirror_path;
         let a = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
         let t = normalize(cross(a, n));
-        let i = MatIn(p, n, ng, t, cross(n, t), proc_attr(h), 0.0, -d, object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz,
+        let i = MatIn(p, n, ng, t, cross(n, t), proc_attr(h), 0.0, -d, object_at(oi * object_stride()).xyz, object_at(oi * object_stride() + 1u).xyz,
                       P.time.x, P.time.y, P.time.z, log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)), cur_depth,
-                      object_at(oi * OBJECT_STRIDE).w, near, object_at(oi * OBJECT_STRIDE + 2u));
+                      object_at(oi * object_stride()).w, near, object_at(oi * object_stride() + 2u));
         let f = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, s.emissive, n, m.base_color.a, false));
         base = f.base;
         rough = f.roughness;

@@ -83,10 +83,10 @@ fn glass_pane_surface(o: vec3<f32>, d: vec3<f32>, h: Hit, m: Material, width: f3
     s.metallic = clamp(metal, 0.0, 1.0);
     s.roughness = clamp(rough, 0.02, 1.0);
     s.specular = m.params.z;
-    s.emissive = m.emissive.rgb * no_tonemap_scale(m) * object_at(oi * OBJECT_STRIDE).w;
+    s.emissive = m.emissive.rgb * no_tonemap_scale(m) * object_at(oi * object_stride()).w;
     s.front = front;
     s.card = false;
-    s.anim = P.time.x - object_at(oi * OBJECT_STRIDE + 1u).w < 0.5;
+    s.anim = P.time.x - object_at(oi * object_stride() + 1u).w < 0.5;
     s.transmission = trans;
     s.ior = max(m.layer.y, 1.0001);
     s.thin = (m.tex1.z & MAT_THIN_WALLED) != 0;
@@ -115,7 +115,7 @@ fn glass_refl_shade(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> vec3<f32>
         rng = proc_normal(h);
         if (dot(rng, d) >= 0.0) { rng = -rng; }
         base = m.base_color.rgb;
-        em = m.emissive.rgb * no_tonemap_scale(m) * object_at(r.info.y * OBJECT_STRIDE).w;
+        em = m.emissive.rgb * no_tonemap_scale(m) * object_at(r.info.y * object_stride()).w;
     } else {
         let td = tri_data(h.tri, h.inst, h.part);
         var e1 = td.e1;

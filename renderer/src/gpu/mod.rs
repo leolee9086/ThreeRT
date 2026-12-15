@@ -80,7 +80,48 @@ impl PipelineTier {
     }
 }
 
+/// 设备发布完整光追入口集。没有 Scene 参数，也没有按缺失项编译的入口。
+pub(crate) struct FixedView {
+    pub(crate) main: wgpu::ComputePipeline,
+    pub(crate) passes: std::collections::HashMap<&'static str, wgpu::ComputePipeline>,
+}
+impl Gpu {
+    pub(crate) fn fixed_view(&self) -> Option<&FixedView> { self.fixed_view.as_ref() }
+    /// 只在设备启动任务中调用，成功后才发布给视口及无窗口执行器。
+    pub fn into_fixed_view(mut self) -> Result<Self> {
+        if !self.hwrt { return Err(anyhow!("固定视口需要硬件光线查询")); }
+        if self.fixed_view.is_some() { return Ok(self); }
+        let _batch = self.pipeline_batch();
+        let v = KernelVariant { runtime_view: true, native_tier: self.is_native_tier(), subgroups: self.subgroups,
+            merged: self.merged, whole_tables: self.whole_tables, guard: loop_guard_of(false),
+            ..KernelVariant::new(true, self.switches, F_INTERIOR) };
+        let code = kernel_wgsl(&self.source, &v);
+        let module = unsafe { self.device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor {
+            label: Some("view-runtime"), source: wgpu::ShaderSource::Wgsl(code.into()) }, kernel_checks()) };
+        let mut entries = vec!["main", "first_hit", "direct", "surface_guides", "guides", "media_train", "media_composite", "cache_resolve"];
+        if !self.merged { entries.push("finish"); }
+        if self.is_native_tier() { entries.extend(["direct_temporal", "indirect_temporal", "indirect_spatial"]); }
+        let cache = self.cache();
+        let make = |entry: &'static str| {
+            let t = Instant::now();
+            let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry), layout: Some(&self.pipeline_layout), module: &module, entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &[("LIVE",1.0)], ..Default::default() }, cache,
+            });
+            if std::env::var_os("THREERT_GPU_TIMING").is_some() { eprintln!("fixed_pipeline={entry} create_us={}", t.elapsed().as_micros()); }
+            (entry, pipeline)
+        };
+        // 用有界的线程池并行驱动编译，不拿设备目录锁，不阻塞窗口。
+        use rayon::prelude::*;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
+        let mut passes: std::collections::HashMap<_, _> = pool.install(|| entries.into_par_iter().map(make).collect());
+        let main = passes.remove("main").expect("fixed main");
+        self.fixed_view = Some(FixedView { main, passes });
+        Ok(self)
+    }
+}
 pub struct Gpu {
+    fixed_view: Option<FixedView>,
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     /// GPU timestamp queries are available (used for adaptive samples per frame in the viewer).
@@ -242,6 +283,7 @@ pub struct Params {
     pub camera_clip: [f32; 4],
     /// 静态介质：实际模式、位图相对词偏移、实例目录长度、预检建议模式。
     /// 预检本身不授予早停权，交互内核默认读取模式 0。
+    pub execution: [u32; 4],
     pub interior_contact: [u32; 4],
 }
 
@@ -1094,6 +1136,7 @@ impl Gpu {
             (None, None, None, None)
         };
         Ok(Gpu {
+            fixed_view: None,
             #[cfg(dlss)]
             dlss_sdk,
             #[cfg(dlss)]
@@ -1295,6 +1338,7 @@ impl Gpu {
 
     /// The radiance cache's per-frame resolve (pathtrace.wgsl `cache_resolve`; kernel bind groups).
     pub fn cache_resolve_pipeline(&self) -> wgpu::ComputePipeline {
+        if let Some(set) = &self.fixed_view { return set.passes["cache_resolve"].clone(); }
         let module = &self.module;
         let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("cache resolve"),

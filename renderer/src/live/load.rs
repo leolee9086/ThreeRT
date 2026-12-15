@@ -154,10 +154,15 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     sc.emitter_slot = gpu::EditRoom::editable(&sc, g.hwrt || crate::units_wanted(g.hwrt, &sc));
     let mut timings = vec![("build_ms".to_string(), t0.elapsed().as_secs_f64() * 1000.0)];
     let mut prep = crate::prepare(g, &mut sc, &mut timings);
-    // 此时实例行、裁剪和材质函数均已确定。与表构造、纹理和加速结构上传并行。
     let kernel = g.scene_kernel(&sc);
-    let passes = g.viewport_passes(&kernel, false, false);
-    g.warm_kernel(&kernel, &passes, false);
+    if g.fixed_view().is_some() && (!kernel.functions.is_empty() || !kernel.geometry_functions.is_empty() || !kernel.volume_functions.is_empty() || !sc.particles.is_empty() || !sc.gpu_particles.is_empty()) {
+        anyhow::bail!("固定 View 不接受场景注入着色器或粒子程序");
+    }
+    let passes = if g.fixed_view().is_none() {
+        let passes = g.viewport_passes(&kernel, false, false);
+        g.warm_kernel(&kernel, &passes, false);
+        Some(passes)
+    } else { None };
     let mut tables = tables::Tables::new(&sc, std::mem::take(&mut prep.emitter_tris), prep.light_tree.take());
     // (THREERT_EDIT_REBUILD=1: every edit rebuilds, a material that starts emitting too: the A/B.)
     tables.emit_in_place = std::env::var("THREERT_EDIT_REBUILD").map_or(true, |v| v != "1");
@@ -171,10 +176,10 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     // (The codes the upload writes with the list: `write_emitters` sends those that change after.)
     let codes_sent: Vec<u32> = prep.gpu_emitter_tris.iter().map(|t| t.code).collect();
     let up = g.upload_kernel(kernel, &sc, &targets.accum, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, &prep.emitter_runs, crate::ltree::nodes_of(tables.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut timings)?;
-    let wait = Instant::now();
-    let _ = g.pipeline(&up.kernel, true);
-    for pass in passes { let _ = g.kernel_pass(&up.kernel, pass); }
-    timings.push(("pipeline_wait_ms".into(), wait.elapsed().as_secs_f64() * 1000.0));
+    if let Some(passes) = passes {
+        let _ = g.pipeline(&up.kernel, true);
+        for pass in passes { let _ = g.kernel_pass(&up.kernel, pass); }
+    }
     let env = Environment {
         sky: SkyState { map: (prep.env.width, prep.env.height), altitude: sky_altitude(&sc.sky).unwrap_or(sc.camera.position.y.max(0.0)), floor: prep.env_nee_floor, cover: sc.environment.cloud_cover, worker: None },
         settings: sc.environment.clone(),

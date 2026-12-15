@@ -775,6 +775,7 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
         aperture: [[0.0; 4]; 3],
         film_window: [0;4],
         camera_clip: [cam.near, 0.0, 0.0, 0.0],
+        execution: [0; 4],
         interior_contact: [0, contact_first as u32, sc.instances.len() as u32, u32::from(contact_mode)],
     };
     let mut params = params;

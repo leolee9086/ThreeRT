@@ -88,7 +88,8 @@ const A_PATH_REG: u32 = 64u;       // normal-map mip variance roughness compensa
 // 连续覆盖率不能用“深层全挡”或静态遮罩代替；阴影、BSDF 和 MIS 必须一致。
 fn approx(a: u32) -> bool {
     let invalid = has(F_COVERAGE) && (a & (A_CUTOUT_PATHS | A_CUTOUT_EMITTERS | A_CUTOUT_DEEP)) != 0u;
-    return !invalid && (APPROX & a) != 0u;
+    @if(runtime_view) { return !invalid && (P.execution.y & a) != 0u; }
+    @if(!runtime_view) { return !invalid && (APPROX & a) != 0u; }
 }
 fn fast_bounce_on() -> bool { return LIVE && (P.procs.x & 4u) != 0u; }
 fn adaptive_indirect_on() -> bool { return LIVE && (P.procs.x & 8u) != 0u; }
@@ -120,7 +121,8 @@ const F_IFUNC: u32 = 268435456u; // a material function on an instanced mesh: `m
 const F_DEFORM: u32 = 1073741824u; // a mesh that deforms among the instances: its previous vertices by its record (the first hit's motion)
 const F_IGLASS: u32 = 536870912u; // glass among an instance's other sections: a shadow ray steps through it by its row (trace_hw.wgsl), a unit's walk skips it
 const F_LISTS: u32 = 134217728u; // light tiles (`lt_list_start`): a scene whose shadow-casting local lights are resampled
-fn has(f: u32) -> bool { return (FEAT & f) != 0u; }
+@if(runtime_view) fn has(f: u32) -> bool { return (P.execution.x & f) != 0u; }
+@if(!runtime_view) fn has(f: u32) -> bool { return (FEAT & f) != 0u; }
 
 struct Params {
     cam_pos: vec4<f32>,   // w = tan(fov/2)
@@ -158,6 +160,7 @@ struct Params {
     aperture: array<vec4<f32>, 3>,
     film_window: vec4<u32>, // pixel origin and full film dimensions, zero outside tiled capture
     camera_clip: vec4<f32>, // x：相机前向近面距离，只限制首段，不影响阴影和反弹
+    execution: vec4<u32>, // 运行时材质和实例能力、近似设置，均不改变管线身份。
     interior_contact: vec4<u32>, // 启用模式、位图相对词偏移、实例数、预检建议
 };
 

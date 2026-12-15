@@ -449,27 +449,29 @@ impl LiveCore {
             }
         }
         self.inst_moved = false;
-        self.choose_kernel(reconstruction.guides(), decoupled);
+        if self.g.fixed_view().is_none() { self.choose_kernel(reconstruction.guides(), decoupled); }
         let g = &self.g;
         let kernel = self.kernel.as_ref().unwrap_or(&self.sc.up.kernel);
         let t_submit = Instant::now();
-        let pipeline = g.pipeline(kernel, true);
-        let guides = reconstruction.guides().then(|| g.kernel_pass(kernel, "surface_guides"));
+        let fixed = g.fixed_view();
+        let pipeline = match fixed { Some(set) => set.main.clone(), None => g.pipeline(kernel, true) };
+        let pass = |name: &'static str| match fixed { Some(set) => set.passes[name].clone(), None => g.kernel_pass(kernel, name) };
+        let guides = reconstruction.guides().then(|| pass("surface_guides"));
         // (No media pass while every medium is hidden: a pool of idle fireballs costs the frame nothing.)
         let media = kernel.features & gpu::F_MEDIA != 0 && self.sc.up.media_hidden.borrow().iter().any(|h| !h);
-        let media_train = (media && self.cache.is_some()).then(|| g.kernel_pass(kernel, "media_train"));
-        let media_composite = media.then(|| g.kernel_pass(kernel, "media_composite"));
+        let media_train = (media && self.cache.is_some()).then(|| pass("media_train"));
+        let media_composite = media.then(|| pass("media_composite"));
         // The pixels a sample's trace leaves at the radiance cache (pathtrace.wgsl `finish`).
-        let finish = self.targets.kernel.deferred.as_ref().filter(|_| self.cache.is_some()).map(|d| (g.kernel_pass(kernel, "finish"), d));
+        let finish = self.targets.kernel.deferred.as_ref().filter(|_| self.cache.is_some()).map(|d| (pass("finish"), d));
         // The frame's camera rays, before its paths (pathtrace.wgsl `first_hit`).
-        let first = g.kernel_pass(kernel, "first_hit");
+        let first = pass("first_hit");
         // The output grid's guides (pathtrace.wgsl `guides`), where the output is composed from them.
-        let out_guides = g.kernel_pass(kernel, if decoupled { "guides" } else { "first_hit" });
+        let out_guides = pass(if decoupled { "guides" } else { "first_hit" });
         // The lights and first-bounce diffuse indirect samples a camera hit resamples (`direct_temporal` -> `direct`,
         // `indirect_temporal` -> `indirect_spatial` on Native).
-        let direct_temporal = g.is_native_tier().then(|| g.kernel_pass(kernel, "direct_temporal"));
-        let indirect_passes = g.is_native_tier().then(|| (g.kernel_pass(kernel, "indirect_temporal"), g.kernel_pass(kernel, "indirect_spatial")));
-        let direct = g.kernel_pass(kernel, "direct");
+        let direct_temporal = g.is_native_tier().then(|| pass("direct_temporal"));
+        let indirect_passes = g.is_native_tier().then(|| (pass("indirect_temporal"), pass("indirect_spatial")));
+        let direct = pass("direct");
         // This frame's sub-pixel jitter (Halton 2, 3), every camera ray's: 8 phases at
         // full resolution, as many more as an output pixel has fewer traced ones (8 / scale^2: the upscaler needs each
         // output pixel visited), in the 12 bits a side the samples carry it in.
@@ -508,6 +510,7 @@ impl LiveCore {
         let prev_cu = self.prev_cam.uniform(self.aspect);
         for k in 0..spp.max(1) {
             let mut p = self.sc.base;
+            p.execution = [kernel.features, kernel.approx, 0, 0];
             // A negative w carries camera-only gain. Zero and one retain the original ABI.
             if p.background[3] == 0.0 && self.background_ev != 0.0 {
                 p.background[3] = -self.background_ev.exp2();

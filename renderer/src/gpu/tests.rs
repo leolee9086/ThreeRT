@@ -186,6 +186,14 @@ fn naga_valid(src: &str) {
 
 // 通过 Naga 实际解析的字段偏移检查 CPU 和两个遍历变体的尾部布局。
 #[test]
+fn fixed_view_runtime_bindings() {
+    let v = KernelVariant { runtime_view: true, native_tier: true, ..KernelVariant::new(true, Default::default(), F_INTERIOR) };
+    let source = kernel_wgsl(&kernel_template(), &v);
+    assert!(source.contains("P.execution.x") && source.contains("P.execution.y"));
+    naga_valid(&source);
+}
+
+#[test]
 fn interior_contact_uniform_abi() {
     use std::mem::{offset_of, size_of};
     for hwrt in [false, true] {

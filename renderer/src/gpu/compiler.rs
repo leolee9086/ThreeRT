@@ -38,6 +38,8 @@ pub fn kernel_template() -> String {
 /// switch code under `override FEAT`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KernelVariant {
+    /// View 设备契约：材质能力逐帧读取，场景不参与编译。
+    pub runtime_view: bool,
     pub hwrt: bool,
     pub native_tier: bool,
     pub subgroups: bool,
@@ -60,10 +62,11 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 14] {
+    pub fn flags(&self) -> [(&'static str, bool); 15] {
         let (k, f) = (&self.switches, |bit: u32| self.features & bit != 0);
         [
             ("hwrt", self.hwrt),
+            ("runtime_view", self.runtime_view),
             ("native_tier", self.native_tier),
             ("subgroups", self.subgroups),
             ("strict", k.strict),
