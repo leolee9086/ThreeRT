@@ -102,9 +102,12 @@
     var rq: ray_query;
     let flags = select(RAY_FLAG_FORCE_OPAQUE, RAY_FLAG_NONE, by_maps) | select(RAY_FLAG_NONE, RAY_FLAG_TERMINATE_ON_FIRST_HIT, any);
     rayQueryInitialize(&rq, acc, RayDesc(flags, mask, tmin, tmax_in, o, d));
-    var pg = GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0));
-    var pprim = 0u;
-    if (!has(F_PROC) && !(has(F_MASKED) && by_maps)) {
+    // 固定 View 在发布场景前拒绝程序几何；透明三角形的候选确认仍须保留。
+    @if(!runtime_view) var pg = GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0));
+    @if(!runtime_view) var pprim = 0u;
+    @if(runtime_view) let triangles_only = true;
+    @if(!runtime_view) let triangles_only = !has(F_PROC);
+    if (triangles_only && !(has(F_MASKED) && by_maps)) {
         rayQueryProceed(&rq);
     } else {
         // Procedural boxes come up as candidates although the query forces opacity (that applies to triangles; checked
@@ -122,16 +125,18 @@
                 }
                 continue;
             }
-            if (c.kind != RAY_QUERY_INTERSECTION_AABB) { continue; }
-            let cur = rayQueryGetCommittedIntersection(&rq);
-            let tmax = select(tmax_in, cur.t, cur.kind != RAY_QUERY_INTERSECTION_NONE);
-            let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), tmin, tmax);
-            // (naga: the hit distance as its own value, not `g.t`, which it scopes wrongly for the ray-query statement.)
-            let gt = g.t;
-            if (gt >= 0.0) {
-                pg = g;
-                pprim = c.primitive_index;
-                rayQueryGenerateIntersection(&rq, gt);
+            @if(!runtime_view) {
+                if (c.kind != RAY_QUERY_INTERSECTION_AABB) { continue; }
+                let cur = rayQueryGetCommittedIntersection(&rq);
+                let tmax = select(tmax_in, cur.t, cur.kind != RAY_QUERY_INTERSECTION_NONE);
+                let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), tmin, tmax);
+                // (naga: the hit distance as its own value, not `g.t`, which it scopes wrongly for the ray-query statement.)
+                let gt = g.t;
+                if (gt >= 0.0) {
+                    pg = g;
+                    pprim = c.primitive_index;
+                    rayQueryGenerateIntersection(&rq, gt);
+                }
             }
         }
     }
@@ -139,7 +144,7 @@
     if (it.kind == RAY_QUERY_INTERSECTION_NONE) {
         return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
     }
-    if (has(F_PROC) && it.kind == RAY_QUERY_INTERSECTION_GENERATED) { return proc_hit(it.t, pg, pprim, it.instance_custom_data); }
+    @if(!runtime_view) if (has(F_PROC) && it.kind == RAY_QUERY_INTERSECTION_GENERATED) { return proc_hit(it.t, pg, pprim, it.instance_custom_data); }
     // (A triangle is an instance's: a scene without instances has none.)
     if (!has(F_INST)) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u); }
     // Its instance's record is the custom data; ti is its mesh's triangle, in model space, and the geometry it was

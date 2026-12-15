@@ -44,7 +44,8 @@ fn gdataf(k: u32) -> f32 { return bitcast<f32>(gdata(k)); }
 fn geometry_function(f: u32, i: GIn) -> GOut { return GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0)); }
 // @geometry-functions-end
 
-fn is_proc(h: Hit) -> bool { return has(F_PROC) && h.tri != 0xffffffffu && (h.tri & PROC_BIT) != 0u; }
+@if(runtime_view) fn is_proc(h: Hit) -> bool { return false; }
+@if(!runtime_view) fn is_proc(h: Hit) -> bool { return has(F_PROC) && h.tri != 0xffffffffu && (h.tri & PROC_BIT) != 0u; }
 
 // Header words of a procedural object (scene::PROC_HEADER): box count, first box word, first data word, material count,
 // bounds min xyz, first material word, bounds max xyz, data length.
@@ -221,17 +222,11 @@ fn proc_normal(h: Hit) -> vec3<f32> {
 // (Until 2026-11-16 a pass / stop decision; the glass's colour then reached only the callers that asked for it, and
 // fog and volume points took its largest channel.)
 //
-// The analytic lights' and the sky's: objects that cast no shadow (castShadow = false, glass) let the ray through,
-// the glass it crosses at its transmission's share and colour (`glass_tr`; in full with A_GLASS_SHADOWS), the media
-// at their transmittance. `sky`: as `glass_tr` takes it.
+// 解析灯和天空先查遮挡，再沿原区间逐层累计玻璃透射，最后只算一次介质。
 fn shadow_tr(o: vec3<f32>, d: vec3<f32>, tmax: f32, sky: bool, rd: u32) -> vec3<f32> {
     shadow_hole = false;
-    if (trace(o, d, tmax, TRACE_SHADOW).tri != 0xffffffffu) { return vec3<f32>(0.0); }
-    var tr = vec3<f32>(1.0);
-    if (!approx(A_GLASS_SHADOWS) && has(F_GLASS)) {
-        tr = glass_tr(o, d, tmax, sky);
-        if (all(tr <= vec3<f32>(0.0))) { return tr; }
-    }
+    let tr = shadow_surfaces(o, d, tmax, sky);
+    if (all(tr <= vec3<f32>(0.0))) { return tr; }
     return tr * media_shadow(o, d, tmax, rd);
 }
 
@@ -257,20 +252,28 @@ fn media_shadow(o: vec3<f32>, d: vec3<f32>, tmax: f32, rd: u32) -> f32 {
     return 1.0;
 }
 
+// 首次查询只看投影物；后续最多八次查询按距离取最近表面。两阶段共享求交，
+// 不能用首个任意命中的距离推进玻璃射线，也不能重置首段的 shadow_hole。
+
 // Without A_GLASS_SHADOWS: what the glass a shadow ray crosses lets through (it has passed every opaque caster). At
 // each glass surface the share of the BSDF's transmission lobe, transmission x (1 - the specular directional albedo)
 // at the crossing angle, times the glass's colour. The ray goes straight (no refraction, no caustics), so a light seen from under
 // water at more than the critical angle still lights through the surface, as its refracted light does. `sky`: an odd
 // number of glass surfaces lets nothing through (sky_tr). Unattenuated, light under a water surface came both
 // through it and from the paths it reflects back (a white furnace through water read 1.25).
-fn glass_tr(o_in: vec3<f32>, d: vec3<f32>, tmax: f32, sky: bool) -> vec3<f32> {
+fn shadow_surfaces(o_in: vec3<f32>, d: vec3<f32>, tmax: f32, sky: bool) -> vec3<f32> {
     var o = o_in;
     var left = tmax;
     var tr = vec3<f32>(1.0);
     var odd = false;
     var t0 = 0.0;
-    for (var k = 0u; k < 8u; k++) {
-        let h = trace(o, d, left, TRACE_CLOSEST);
+    for (var k = 0u; k <= 8u; k++) {
+        let h = trace(o, d, left, select(TRACE_CLOSEST, TRACE_SHADOW, k == 0u));
+        if (k == 0u) {
+            if (h.tri != 0xffffffffu) { return vec3<f32>(0.0); }
+            if (approx(A_GLASS_SHADOWS) || !has(F_GLASS)) { break; }
+            continue;
+        }
         if (h.tri == 0xffffffffu) { break; }
         t0 += h.t;
         let g = glass_hit(h, d, t0);

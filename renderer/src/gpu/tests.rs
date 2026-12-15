@@ -271,6 +271,9 @@ fn fixed_view_runtime_bindings() {
     let source = kernel_wgsl(&kernel_template(), &v);
     assert!(source.contains("P.execution.x") && source.contains("P.execution.y"));
     assert!(!source.contains("override OBJECT_STRIDE"));
+    // 固定设备支持遮罩三角形候选，但不接收程序 AABB。
+    assert!(!source.contains("rayQueryGenerateIntersection("));
+    assert!(source.contains("rayQueryConfirmIntersection("));
     naga_valid(&source);
 }
 
