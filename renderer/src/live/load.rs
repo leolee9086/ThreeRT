@@ -155,7 +155,8 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     let mut timings = vec![("build_ms".to_string(), t0.elapsed().as_secs_f64() * 1000.0)];
     let mut prep = crate::prepare(g, &mut sc, &mut timings);
     let kernel = g.scene_kernel(&sc);
-    if g.fixed_view().is_some() && (!kernel.functions.is_empty() || !kernel.geometry_functions.is_empty() || !kernel.volume_functions.is_empty() || !sc.particles.is_empty() || !sc.gpu_particles.is_empty()) {
+    // 固定 View 的可见性查询只接受三角形，程序包围盒必须在发布场景前拒绝。
+    if g.fixed_view().is_some() && (!sc.procs.is_empty() || !kernel.functions.is_empty() || !kernel.geometry_functions.is_empty() || !kernel.volume_functions.is_empty() || !sc.particles.is_empty() || !sc.gpu_particles.is_empty()) {
         anyhow::bail!("固定 View 不接受场景注入着色器或粒子程序");
     }
     let passes = if g.fixed_view().is_none() {

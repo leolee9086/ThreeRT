@@ -624,8 +624,10 @@ fn emissive_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> Ma
 fn object_of(a: TriAttr) -> u32 { return bitcast<u32>(a.x.y); }
 // vec4s per object (scene.rs OBJECT_STRIDE): (pivot, power), (bounds size, time of the last power edit), per-instance
 // data (`MatIn.custom`).
-override OBJECT_STRIDE: u32 = select(3u, 4u, (FEAT & F_TINT) != 0u);
-fn object_stride() -> u32 { return select(3u, 4u, has(F_TINT)); }
+// 普通宿主沿用特化常量；固定 View 只从本帧绑定读取步幅。
+@if(!runtime_view) override OBJECT_STRIDE: u32 = select(3u, 4u, (FEAT & F_TINT) != 0u);
+@if(!runtime_view) fn object_stride() -> u32 { return OBJECT_STRIDE; }
+@if(runtime_view) fn object_stride() -> u32 { return select(3u, 4u, has(F_TINT)); }
 // An instanced object's instance colour (three.js `instanceColor`), white for every other object.
 fn obj_tint(oi: u32) -> vec3<f32> { return object_at(oi * object_stride() + 3u).rgb; }
 // Instance power (UE material "Power", scripts animate it): scales the emission of everything the node draws.

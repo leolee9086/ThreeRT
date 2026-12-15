@@ -1328,11 +1328,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let fast_b = fast_bounce_on();
                 var e = e_pre;
                 if (!have_e) {
-                    if (fast_b && (!spec_lobe || rough0 >= 0.4)) {
-                        e = cache_get_stochastic(s, hit_light, width, rng_sub(rng_dim(D_CACHE), 0x40000001u));
-                    } else {
-                        e = cache_get_cone(s, hit_light, width);
-                    }
+                    e = cache_lookup(s, hit_light, width, fast_b && (!spec_lobe || rough0 >= 0.4), 0x40000001u);
                 }
                 let later = hit_light || e.w < CACHE_WARM;
                 if (ir_eligible && depth == 1u && !spec_lobe && later) {

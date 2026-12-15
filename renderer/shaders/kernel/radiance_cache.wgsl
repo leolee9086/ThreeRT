@@ -116,10 +116,22 @@ fn cache_tap_visible(p: vec3<f32>, ng: vec3<f32>, tap: vec3<f32>, q: vec3<i32>, 
     if (dist == 0.0) { return true; }
     let origin = offset_origin(p, ng);
     @if(hwrt) {
-        let saved_row = hit_row;
-        let h = trace_opaque(origin, delta / dist, 0.0, dist, 0xffu, true, false);
-        hit_row = saved_row;
-        return h.tri == 0xffffffffu;
+        // 只有三角形时，只读是否命中；不解码材质、实例行，也不写 hit_row。
+        // 和原查询一样强制不透明，不能借用会穿过遮罩的普通阴影遍历。
+        @if(runtime_view) {
+            let dir = delta / dist;
+            @if(strict) if (ray_bad(origin, dir, dist)) { return true; }
+            var rq: ray_query;
+            rayQueryInitialize(&rq, acc, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0xffu, 0.0, dist, origin, dir));
+            rayQueryProceed(&rq);
+            return rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE;
+        }
+        @if(!runtime_view) {
+            let saved_row = hit_row;
+            let h = trace_opaque(origin, delta / dist, 0.0, dist, 0xffu, true, false);
+            hit_row = saved_row;
+            return h.tri == 0xffffffffu;
+        }
     }
     @if(!hwrt) { return trace(origin, delta / dist, dist, TRACE_ANY).tri == 0xffffffffu; }
 }
@@ -267,10 +279,12 @@ fn cache_get(s: Surface, indirect: bool) -> vec4<f32> {
 
 // Single-probe tangent-plane jittered + stochastic-level-dithered cache lookup for diffuse and matte secondary bounces,
 // matching `cache_sample_plane_d` and cascade blending in expectation while replacing 9..13 hash scans with 1..2.
-fn cache_get_stochastic(s: Surface, indirect: bool, cone_w: f32, rd: u32) -> vec4<f32> {
-    if (!cache_adaptive()) {
+// 随机和常规查询共用一个非随机调用点；仅在真正选择随机采样时派生维度。
+fn cache_lookup(s: Surface, indirect: bool, cone_w: f32, stochastic: bool, stream: u32) -> vec4<f32> {
+    if (!stochastic || !cache_adaptive()) {
         return cache_get_cone(s, indirect, cone_w);
     }
+    let rd = rng_sub(rng_dim(D_CACHE), stream);
     let raw_lvl = cache_raw_lvl(s.p);
     let lvl0 = i32(floor(raw_lvl));
     let cell0 = exp2(f32(lvl0));
@@ -628,12 +642,7 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         // Every vertex is traced (each update carries `depth` more bounces into the cache, so multiple bounces build up
         // quickly); the path ends in the cache, or on a cold voxel in that vertex's direct light.
         if (k + 1u == depth) {
-            var c: vec4<f32>;
-            if (fast_bounce_on()) {
-                c = cache_get_stochastic(s2, false, cone.x, rng_sub(rng_dim(D_CACHE), 0x40000010u + k));
-            } else {
-                c = cache_get_cone(s2, false, cone.x);
-            }
+            let c = cache_lookup(s2, false, cone.x, fast_bounce_on(), 0x40000010u + k);
             if (c.w >= CACHE_WARM) {
                 tail = c.rgb;
             } else {
@@ -664,11 +673,7 @@ fn cache_end(s: Surface, d: vec3<f32>, cone: vec2<f32>, thr: vec3<f32>, depth: u
     let v1 = -d;
     var e = e_pre;
     if (!have_e) {
-        if (fast_bounce_on() && !hit_light) {
-            e = cache_get_stochastic(s, hit_light, cone.x, rng_sub(rng_dim(D_CACHE), 0x40000001u));
-        } else {
-            e = cache_get_cone(s, hit_light, cone.x);
-        }
+        e = cache_lookup(s, hit_light, cone.x, fast_bounce_on() && !hit_light, 0x40000001u);
     }
     if (train || e.w < CACHE_WARM) {
         // Training tiles trace deep (coherent: whole SIMD groups); scattered cold pixels one vertex.

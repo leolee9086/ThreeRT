@@ -264,6 +264,7 @@ fn fixed_view_runtime_bindings() {
     let v = KernelVariant { runtime_view: true, native_tier: true, ..KernelVariant::new(true, Default::default(), F_INTERIOR) };
     let source = kernel_wgsl(&kernel_template(), &v);
     assert!(source.contains("P.execution.x") && source.contains("P.execution.y"));
+    assert!(!source.contains("override OBJECT_STRIDE"));
     naga_valid(&source);
 }
 

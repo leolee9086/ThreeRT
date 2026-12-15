@@ -13,9 +13,9 @@
     if (rays_off) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u); }
     let mask = select(0xffu, 1u, mode == TRACE_SHADOW);
     let any = mode != TRACE_CLOSEST;
-    // (A scene without cutouts: one query. A feature bit: the kernel has this or what follows, not both. Glass among an
-    // instance's other sections is stepped through as a cutout is: `passes`.)
-    if (!has(F_MASKED) && !has(F_IGLASS)) { return trace_opaque(o, d, tmin, tmax_in, mask, any, false); }
+    // 固定管线的掩码来自帧参数，不能指望编译器删除独立的不透明查询。
+    // 让它复用有序遍历的第一次查询，按原始区间返回，不做遮罩或玻璃判断。
+    let plain = !has(F_MASKED) && !has(F_IGLASS);
     // Whether a cutout stops this ray as any triangle does: A_CUTOUT_PATHS (pathtrace.wgsl `cutouts_opaque`).
     @if(!cutout_lite) let solid = cutouts_opaque();
     @if(cutout_lite) let solid = cutouts_opaque() || any;
@@ -65,7 +65,8 @@
     var t0 = 0.0;
     var hole = false;
     for (var k = 0u; k < steps + u32(any); k++) {
-        let h = trace_opaque(o + d * t0, d, max(tmin - t0, 0.0), tmax_in - t0, mask, first, false);
+        let h = trace_opaque(select(o + d * t0, o, plain), d, select(max(tmin - t0, 0.0), tmin, plain), tmax_in - t0, mask, first, false);
+        if (plain) { return h; }
         if (h.tri == 0xffffffffu) {
             // (A shadow ray comes here in order only past a cutout that let it through, `shadow_hole`, or past glass.)
             if (any && !first && hole) { shadow_hole = true; }
