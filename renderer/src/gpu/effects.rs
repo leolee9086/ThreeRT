@@ -1041,13 +1041,21 @@ impl Gpu {
     }
 
 
+    pub(super) fn create_skin_pipeline(&self) -> wgpu::ComputePipeline {
+        let d = &self.device;
+        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("skin"), source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/skin.wgsl").into()) });
+        d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("skin"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: self.cache() })
+    }
+
     /// The skinning pass of `scene`: its pipeline, the models' corners, a job each skinned model, and room for a frame's
     /// work and every job's palette. `tree`: software traversal's words' heap and leaves, for the pass that takes the
     /// leaves again.
     pub(super) fn skin_pass(&self, scene: &Scene, vertices: &wgpu::Buffer, tree: Option<(&wgpu::Buffer, &wgpu::Buffer)>) -> SkinGpu {
         let d = &self.device;
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("skin"), source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/skin.wgsl").into()) });
-        let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("skin"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: self.cache() });
+        let pipeline = match self.fixed_view() {
+            Some(view) => view.skin.clone(),
+            None => self.create_skin_pipeline(),
+        };
         // The models' vertices one model after another (`indexed::Indexed::skins`).
         let ix = &scene.indexed;
         let mut source_first = vec![];

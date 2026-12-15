@@ -782,6 +782,9 @@ impl super::Device {
                     naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
                 }
                 .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?;
+                if std::env::var_os("THREERT_GPU_TIMING").is_some() && naga_stage == naga::ShaderStage::Compute {
+                    eprintln!("vk_compute entry={} spirv_bytes={}", stage.entry_point, spv.len() * 4);
+                }
                 self.create_shader_module_impl(&spv, &None)?
             }
         };
@@ -2232,6 +2235,7 @@ impl crate::Device for super::Device {
             super::PipelineCache,
         >,
     ) -> Result<super::ComputePipeline, crate::PipelineError> {
+        let timer = std::env::var_os("THREERT_GPU_TIMING").map(|_| std::time::Instant::now());
         let compiled = self.compile_stage(
             &desc.stage,
             naga::ShaderStage::Compute,
@@ -2249,6 +2253,7 @@ impl crate::Device for super::Device {
             .map(|it| it.raw)
             .unwrap_or(vk::PipelineCache::null());
 
+        let before_driver = timer.map(|t| t.elapsed());
         let mut raw_vec = {
             profiling::scope!("vkCreateComputePipelines");
             unsafe {
@@ -2259,6 +2264,9 @@ impl crate::Device for super::Device {
             }?
         };
 
+        if let (Some(t), Some(front)) = (timer, before_driver) {
+            eprintln!("vk_compute entry={} stage_us={} driver_us={}", desc.stage.entry_point, front.as_micros(), (t.elapsed() - front).as_micros());
+        }
         let raw = raw_vec.pop().unwrap();
         if let Some(label) = desc.label {
             unsafe { self.shared.set_object_name(raw, label) };

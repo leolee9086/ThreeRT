@@ -82,6 +82,7 @@ impl PipelineTier {
 
 /// 设备发布完整光追入口集。没有 Scene 参数，也没有按缺失项编译的入口。
 pub(crate) struct FixedView {
+    skin: wgpu::ComputePipeline,
     pub(crate) main: wgpu::ComputePipeline,
     pub(crate) passes: std::collections::HashMap<&'static str, wgpu::ComputePipeline>,
 }
@@ -116,7 +117,11 @@ impl Gpu {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
         let mut passes: std::collections::HashMap<_, _> = pool.install(|| entries.into_par_iter().map(make).collect());
         let main = passes.remove("main").expect("fixed main");
-        self.fixed_view = Some(FixedView { main, passes });
+        // 发光面与蒙皮可在任何编辑中出现；不能等第一个使用者触发编译。
+        self.emitter_fill_pipeline();
+        self.weigh_pipelines();
+        let skin = self.create_skin_pipeline();
+        self.fixed_view = Some(FixedView { main, passes, skin });
         Ok(self)
     }
 }

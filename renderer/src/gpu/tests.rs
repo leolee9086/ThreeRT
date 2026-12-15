@@ -4,6 +4,26 @@ use super::compiler::{guard_limit, kernel_checks_of, writes_field, RECORDS};
 use super::effects::{LeafJob, SkinJob, SKIN_BLOCK, SKIN_ROW};
 use super::*;
 
+/// 不读取任何场景，直接计量设备固定入口的准备；由外部指定隔离缓存目录。
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "requires native hardware ray queries"]
+fn fixed_view_device_only() {
+    let start = Instant::now();
+    let gpu = Gpu::new().unwrap();
+    eprintln!("device_only adapter={} device_ms={}", gpu.adapter_info.name, start.elapsed().as_millis());
+    let batch = gpu.pipeline_batch();
+    let before = Instant::now();
+    let gpu = gpu.into_fixed_view().unwrap();
+    let prepared = before.elapsed();
+    drop(batch);
+    let set = gpu.fixed_view().unwrap();
+    assert!(gpu.fill.get().is_some() && gpu.weigh.get().is_some());
+    assert!(gpu.pipelines.lock().unwrap().is_empty() && gpu.kernel_passes.lock().unwrap().is_empty());
+    eprintln!("device_only entries={} prepare_ms={} save_ms={}", set.passes.len()+1, prepared.as_millis(), (before.elapsed()-prepared).as_millis());
+    assert!(set.passes.contains_key("first_hit") && set.passes.contains_key("direct"));
+}
+
 /// A package built before the kernel was WESL carries the scene library's old hash (`a * b ^ c * d`): as it is,
 /// WESL refuses it (Daylight Home on ThreeRT 0.4.2: the engine panicked); through `legacy_wgsl` it compiles.
 #[test]

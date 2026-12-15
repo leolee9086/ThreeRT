@@ -206,33 +206,9 @@ fn cache_get_cone(s: Surface, indirect: bool, cone_w: f32) -> vec4<f32> {
         prox = cache_decode_prox(cache_val_load(center_slot * 2u + 1u).w);
     }
 
-    // Crevices, corners, and narrow slits (`prox > 0.14`): refine down into subdivided child levels (`lvl0 - 1`, `lvl0 - 2`)
-    // only once child levels have accumulated sufficient sample maturity (`>= 12..40` samples) so sparse sub-voxels never
-    // inject low-sample variance over a converged parent voxel.
-    if (prox > 0.14 && cone_w < 2.5 * cell0) {
-        let e_base = cache_sample_plane_d(s.p, s.ng, lvl0, dir_code, indirect);
-        var e_fine = cache_sample_plane_d(s.p, s.ng, lvl0 - 1, dir_code, indirect);
-        var fine_mat = smoothstep(10.0, 36.0, e_fine.w);
-        if (prox > 0.35) {
-            let e_sub2 = cache_sample_plane_d(s.p, s.ng, lvl0 - 2, dir_code, indirect);
-            let sub2_mat = smoothstep(12.0, 44.0, e_sub2.w);
-            if (sub2_mat > 0.0) {
-                let t2 = clamp((prox - 0.35) / 0.18, 0.0, 1.0) * sub2_mat;
-                e_fine = select(e_sub2, vec4<f32>(mix(e_fine.rgb, e_sub2.rgb, t2), max(e_fine.w, e_sub2.w)), e_fine.w >= CACHE_WARM);
-                fine_mat = max(fine_mat, sub2_mat);
-            }
-        }
-        if (fine_mat > 0.0) {
-            let tf = clamp((prox - 0.14) / 0.20, 0.0, 1.0) * fine_mat;
-            if (e_base.w >= CACHE_WARM) {
-                return vec4<f32>(mix(e_base.rgb, e_fine.rgb, tf), max(e_base.w, e_fine.w));
-            }
-            return e_fine;
-        }
-        if (e_base.w >= CACHE_WARM) { return e_base; }
-    }
-
-    // Open surfaces: ray-cone footprint coarsening + continuous trilinear blend across adjacent cascade octaves.
+    // 每次只访问当前需要的一级。共用一个双线性/可见性查询调用点，避免驱动
+    // 对八个调用点分别内联哈希探测、四个 tap 和硬件查询。保持原先的顺序与早退。
+    let refine = prox > 0.14 && cone_w < 2.5 * cell0;
     var target_lvl = raw_lvl;
     if (!indirect && cone_w > 0.0 && prox < 0.12) {
         let open_gain = 1.0 - prox / 0.12;
@@ -242,33 +218,45 @@ fn cache_get_cone(s: Surface, indirect: bool, cone_w: f32) -> vec4<f32> {
     }
     let lo_lvl = i32(floor(target_lvl));
     let f_lvl = fract(target_lvl);
-    var best = cache_sample_plane_d(s.p, s.ng, lo_lvl, dir_code, indirect);
     let hi_blend = smoothstep(0.45, 1.0, f_lvl);
-    if (hi_blend > 0.01 || best.w < CACHE_WARM * 2.5) {
-        let e_hi = cache_sample_plane_d(s.p, s.ng, lo_lvl + 1, dir_code, indirect);
-        if (e_hi.w >= CACHE_WARM) {
-            if (best.w >= CACHE_WARM) {
-                let warm_pull = clamp(1.0 - best.w / (CACHE_WARM * 3.0), 0.0, 0.65);
-                let t = max(hi_blend, warm_pull);
-                best = vec4<f32>(mix(best.rgb, e_hi.rgb, t), max(best.w, e_hi.w));
-            } else {
-                best = e_hi;
+    let levels = array<i32, 8>(lvl0, lvl0 - 1, lvl0 - 2, lo_lvl, lo_lvl + 1, lvl0 - 1, lvl0 + 2, lvl0 + 4);
+    var base = vec4<f32>(0.0);
+    var fine = vec4<f32>(0.0);
+    var best = vec4<f32>(0.0);
+    var fine_mat = 0.0;
+    for (var i = select(3u, 0u, refine); i < 8u; i++) {
+        if (i == 4u && !(hi_blend > 0.01 || best.w < CACHE_WARM * 2.5)) { break; }
+        let e = cache_sample_plane_d(s.p, s.ng, levels[i], dir_code, indirect);
+        if (i == 0u) { base = e; continue; }
+        if (i == 1u) {
+            fine = e;
+            fine_mat = smoothstep(10.0, 36.0, e.w);
+            if (prox > 0.35) { continue; }
+            i = 2u; // 不需要第二级细化，直接合成。
+        } else if (i == 2u) {
+            let sub2_mat = smoothstep(12.0, 44.0, e.w);
+            if (sub2_mat > 0.0) {
+                let t2 = clamp((prox - 0.35) / 0.18, 0.0, 1.0) * sub2_mat;
+                fine = select(e, vec4<f32>(mix(fine.rgb, e.rgb, t2), max(fine.w, e.w)), fine.w >= CACHE_WARM);
+                fine_mat = max(fine_mat, sub2_mat);
             }
-        } else if (e_hi.w > best.w) {
-            best = e_hi;
         }
-    }
-    if (best.w >= CACHE_WARM) { return best; }
-
-    let e_finer = cache_sample_plane_d(s.p, s.ng, lvl0 - 1, dir_code, indirect);
-    if (e_finer.w > best.w) { best = e_finer; }
-    if (best.w < CACHE_WARM) {
-        let e_c2 = cache_sample_plane_d(s.p, s.ng, lvl0 + 2, dir_code, indirect);
-        if (e_c2.w > best.w) { best = e_c2; }
-    }
-    if (best.w < CACHE_WARM) {
-        let e_c4 = cache_sample_plane_d(s.p, s.ng, lvl0 + 4, dir_code, indirect);
-        if (e_c4.w > best.w) { best = e_c4; }
+        if (i == 2u) {
+            if (fine_mat > 0.0) {
+                if (base.w < CACHE_WARM) { return fine; }
+                let tf = clamp((prox - 0.14) / 0.20, 0.0, 1.0) * fine_mat;
+                return vec4<f32>(mix(base.rgb, fine.rgb, tf), max(base.w, fine.w));
+            }
+            if (base.w >= CACHE_WARM) { return base; }
+            continue;
+        }
+        if (i == 3u) { best = e; continue; }
+        if (i == 4u && e.w >= CACHE_WARM && best.w >= CACHE_WARM) {
+            let warm_pull = clamp(1.0 - best.w / (CACHE_WARM * 3.0), 0.0, 0.65);
+            return vec4<f32>(mix(best.rgb, e.rgb, max(hi_blend, warm_pull)), max(best.w, e.w));
+        }
+        if (e.w > best.w) { best = e; }
+        if (best.w >= CACHE_WARM) { break; }
     }
     return best;
 }
