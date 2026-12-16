@@ -1085,8 +1085,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (all(thr == vec3<f32>(0.0))) { break; }
                 last++;
                 o += d * flight.distance_m;
+                // 同一均匀介质内的零半径局部灯是离散方向，HG 连续采样命中概率为零，
+                // 因而光源策略权重为 1。跨界路径不能套用本段消光或直线穿过折射面。
+                let first_local = P.counts2.x;
+                let local_count = P.counts.x - first_local;
+                if (local_count > 0u) {
+                    let u_light = rng1(rng_sub(rng_dim(D_VOL_LIGHT), 0x410u));
+                    let lamp = light_at(first_local + min(u32(u_light * f32(local_count)), local_count - 1u));
+                    if (lamp.dir.w == 0.0 && u32(lamp.pos.w) != 3u) {
+                        let ls = local_light(lamp, o, vec2<f32>(0.0));
+                        if (any(ls.c > vec3<f32>(0.0)) && ls.dist > 1e-6) {
+                            let blocker = trace(o, ls.sl, ls.dist, TRACE_ANY);
+                            if (blocker.tri == 0xffffffffu) {
+                                let transmittance = exp(-(absorption + sc.xyz) * ls.dist);
+                                let density = hg_phase(sc.w, dot(d, ls.sl));
+                                radiance += thr * ls.c * transmittance * (density * f32(local_count));
+                            }
+                        }
+                    }
+                }
                 d = sample_hg(d,sc.w);
-                // 尚未从内部连接光源，本次仅相函数采样，不参与另一种不存在的 MIS 策略。
+                // 环境和自发光几何仍只有相函数采样，不削减其权重。
                 last_pdf = 0.0; last_surface = vec4<f32>(0.0);
                 specular_bounce = true; straight = false; mirror_path = false; delta_path = false;
                 cone_w += cone_a * flight.distance_m; cone_a += 2.0;
