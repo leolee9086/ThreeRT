@@ -1313,8 +1313,9 @@ fn sun_visibility(shadows: bool, o: vec3<f32>, l: vec3<f32>, rd: u32) -> vec3<f3
             origin = exit_o;
             continue;
         }
-        return straight;
+        break;
     }
+    return vec3<f32>(0.0);
 }
 
 // Directional lights alone, as `direct_light` takes them (one shadow ray a light): used by `guides` (avoids compiling
