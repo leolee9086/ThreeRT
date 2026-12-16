@@ -1273,6 +1273,38 @@ fn hg_phase(g: f32, c: f32) -> f32 {
     return (1.0 - g * g) / (4.0 * PI * d * sqrt(d));
 }
 
+// 平行双界面的主透射束：外侧均为空气，出射方向与入射方向相同，
+// 但出射点必须由折射后的真实几何交点决定。仅补普通直连被挡的方向灯。
+fn sun_visibility(shadows: bool, o: vec3<f32>, l: vec3<f32>, rd: u32) -> vec3<f32> {
+    let straight = light_vis(shadows, o, l, INF, rd);
+    @if(hwrt && solid_interior) if (shadows && all(straight == vec3<f32>(0.0)) && !has(F_MEDIA) && !has(F_HMEDIA)) {
+        let h = trace(o,l,INF,TRACE_CLOSEST);
+        if (h.tri == 0xffffffffu || is_proc(h)) { return straight; }
+        let a = optical_candidate(h,l);
+        if (!a.front || a.optical_id == 0u) { return straight; }
+        let m = material_at(a.optical_id-1u);
+        let n = m.layer.y;
+        let inside = refract(l,a.ng,1.0/n);
+        let ci = -dot(a.ng,l);
+        let ct = -dot(a.ng,inside);
+        if (ct <= 0.0) { return straight; }
+        let p = o + l*h.t;
+        let entry = offset_origin(p,-a.ng);
+        let q = trace(entry,inside,INF,TRACE_CLOSEST);
+        if (q.tri == 0xffffffffu || is_proc(q)) { return straight; }
+        let b = optical_candidate(q,inside);
+        if (b.front || b.optical_object != a.optical_object || b.optical_id != a.optical_id || length(a.ng-b.ng)>1e-5) { return straight; }
+        // 从出射平面反算全程，避免把防自交偏移算成玻璃厚度损失。
+        let distance_m = q.t - dot(entry-p,b.ng)/ct;
+        let exit_o = offset_origin(p+inside*distance_m,-b.ng);
+        let rs = (ci-n*ct)/(ci+n*ct);
+        let rp = (n*ci-ct)/(n*ci+ct);
+        let t = 1.0-0.5*(rs*rs+rp*rp);
+        return shadow_surfaces(exit_o,l,INF,false)*exp(-distance_m*(m.mp[5].xyz+m.mp[6].xyz))*(t*t);
+    }
+    return straight;
+}
+
 // Directional lights alone, as `direct_light` takes them (one shadow ray a light): used by `guides` (avoids compiling
 // local lights, emitter trees, and sky sampling into the output-resolution guide pass).
 fn directional_only_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
@@ -1290,10 +1322,10 @@ fn directional_only_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
         let l = basis(to_light) * vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t);
         let f = eval_bsdf_k(s, lb, v, l, li.x.y);
         if (any(f > vec3<f32>(0.0))) {
-            let vis = light_vis(li.ext.w >= 0.5, light_origin(s, o, l), l, INF, rng_sub(rng_dim(D_SUN_VIS), i));
+            let vis = sun_visibility(li.ext.w >= 0.5, light_origin(s, o, l), l, rng_sub(rng_dim(D_SUN_VIS), i));
             if (any(vis > vec3<f32>(0.0))) {
                 let pdf_l = 1.0 / (2.0 * PI * (1.0 - cos_max));
-                sum += li.color.rgb * f * light_mis(pdf_l, s, lb, v, l) * tr3(vis);
+                sum += li.color.rgb * f * light_mis(pdf_l, s, lb, v, l) * vis;
             }
         }
     }
@@ -1400,14 +1432,14 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
         sun_active += 1u;
         let f = eval_bsdf_k(s, lb, v, l, li.x.y);
         if (any(f > vec3<f32>(0.0))) {
-            let vis = light_vis(li.ext.w >= 0.5, light_origin(s, o, l), l, INF, rng_sub(rng_dim(D_SUN_VIS), i));
+            let vis = sun_visibility(li.ext.w >= 0.5, light_origin(s, o, l), l, rng_sub(rng_dim(D_SUN_VIS), i));
             if (any(vis > vec3<f32>(0.0))) {
                 sun_umbra = false;
                 if (any(vis < vec3<f32>(0.9999)) || (has(F_MASKED) && shadow_hole)) { sun_clear = false; }
                 let pdf_l = 1.0 / (2.0 * PI * (1.0 - cos_max));
                 let frac = split_frac;
                 let wgt = light_mis(pdf_l, s, lb, v, l);
-                let v3 = tr3(vis);
+                let v3 = vis;
                 sum += li.color.rgb * f * wgt * v3;
                 dl_spec += li.color.rgb * f * wgt * v3 * frac;
             } else {
