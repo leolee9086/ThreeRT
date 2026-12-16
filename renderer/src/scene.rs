@@ -1803,6 +1803,8 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                     retained.edits_meshes |= *own_blas || n.driven;
                     *retained.proxy(*id) = Proxy { object: Some(oi), card: None, draw: Draw::Instance(InstanceRef { instance: instances.len() as u32, mesh: MeshKind::Own, moves: n.driven || w.movable(*id) }) };
                     let mine = section_rows(meshes[mesh as usize].sections(&sections), if grouped { &gpu_mats } else { std::slice::from_ref(&mat) }, &materials);
+                    check_mesh_interiors(&meshes[mesh as usize], &sections, &pool_tris, &mine, &materials)
+                        .with_context(|| format!("对象 {} 几何 {geometry}", n.name))?;
                     instances.push(Instance { mesh, world: m, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
                     rows.extend(mine);
                 }
@@ -1856,6 +1858,8 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                     let object = (objects.len() / stride) as u32;
                     retained.proxy(*id).draw = Draw::Instanced(InstancedPlace { first: instances.len() as u32, capacity: *capacity, object, mesh: Some(mesh), drawn: t.count });
                     let mine = section_rows(meshes[mesh as usize].sections(&sections), std::slice::from_ref(&mat), &materials);
+                    check_mesh_interiors(&meshes[mesh as usize], &sections, &pool_tris, &mine, &materials)
+                        .with_context(|| format!("对象 {} 几何 {geometry}", n.name))?;
                     for (i, &(wm, hidden)) in placed.iter().enumerate() {
                         let (lo, hi) = meshes[mesh as usize].placed_bounds(wm);
                         objects.extend_from_slice(&copy_row(entry(i, wm, Vec3::from(hi - lo)), emits && hidden)[..stride]);
@@ -2676,6 +2680,25 @@ pub fn section_rows(sections: &[Section], mats: &[u32], materials: &[GpuMaterial
     sections.iter().map(|s| row_of(mats[(s.slot as usize).min(mats.len() - 1)], materials)).collect()
 }
 
+/// 使用最终绘制的分段和实例材质行；不重新解释重叠分组或未绘制的面。
+/// 同材质可以跨段闭合，不同材质不能互相补洞。仅在组装阶段按分段顺序调用。
+fn check_mesh_interiors(mesh: &InstMesh, sections: &[Section], pool: &[[Vec3A; 3]], rows: &[Row], materials: &[GpuMaterial]) -> Result<()> {
+    let mut boundaries = std::collections::BTreeMap::<u32, crate::interior_boundary::Boundary>::new();
+    for (section, row) in mesh.sections(sections).iter().zip(rows) {
+        let mat = row_material(row);
+        if materials[mat as usize].tex1[2] & MAT_INTERIOR == 0 { continue; }
+        let boundary = boundaries.entry(mat).or_default();
+        let first = mesh.first as usize + section.first as usize;
+        for tri in &pool[first..first + section.count as usize] {
+            boundary.add(&tri.map(Vec3::from), &[0, 1, 2])?;
+        }
+    }
+    for (mat, boundary) in boundaries {
+        boundary.check().with_context(|| format!("显式介质材质 {mat} 的网格边界无效"))?;
+    }
+    Ok(())
+}
+
 /// A material that emits: the triangles drawn with it are their instance's emitters in the light list
 /// (`rows_emitters`; a model's mesh: `InstMesh::emitters`).
 pub fn emissive(g: &GpuMaterial) -> bool {
@@ -2876,6 +2899,30 @@ mod spot_cone_tests {
 #[cfg(test)]
 mod instance_tests {
     use super::*;
+
+    #[test]
+    fn interior_sections_follow_drawn_faces_and_material_identity() {
+        let mut g = world::Geometry {
+            positions: vec![0.,0.,0., 1.,0.,0., 0.,1.,0., 0.,0.,1.],
+            normals: [0.,0.,1.].repeat(4), uvs: vec![0.; 8], colors: vec![],
+            indices: vec![0,2,1, 0,1,3, 0,3,2, 1,2,3],
+            groups: vec![[0,12,0], [9,3,1]],
+        };
+        let check = |g: &world::Geometry, slots: [u32; 2]| {
+            let d = section_mesh(g, true, 1, 0, false);
+            let mut pool = vec![[Vec3A::ZERO; 3]];
+            pool.extend(d.tris);
+            let mut materials = [GpuMaterial::default(), GpuMaterial::default()];
+            materials[0].tex1[2] |= MAT_INTERIOR;
+            let rows = section_rows(&d.sections, &slots, &materials);
+            check_mesh_interiors(&d.mesh, &d.sections, &pool, &rows, &materials)
+        };
+        check(&g, [0, 0]).unwrap();
+        assert!(check(&g, [0, 1]).is_err());
+        g.groups = vec![[0, 9, 0]];
+        assert!(check(&g, [0, 0]).is_err());
+        check(&g, [1, 1]).unwrap();
+    }
 
     /// The kernel's procedural data (pathtrace.wgsl `proc_box`, `surface_proc`, `trace_procs`): per object a header,
     /// then materials, boxes and data, the header pointing at each.
