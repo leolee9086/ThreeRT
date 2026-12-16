@@ -929,11 +929,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var ir_withheld = vec3<f32>(0.0);
     var interiors: InteriorSet;
     var interior_steps = 0u;
+    var pending_phase_pdf = 0.0;
     var null_interface = false;
     var interface_min = 0.0;
     var source_face = vec2<u32>(0xffffffffu);
     for (var depth = 0u; depth <= last; depth++) {
         var contact_key = vec2<u32>(0u);
+        // 只允许相邻顶点竞争。穿界、反射或再次散射均不能继承上一段的光源密度。
+        let incoming_phase_pdf = pending_phase_pdf;
+        pending_phase_pdf = 0.0;
         cur_depth = depth;
         // 只在离开界面的首段排除零距自交，散射后的下一段必须重新从零开始。
         let segment_min = interface_min;
@@ -1104,8 +1108,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         }
                     }
                 }
-                d = sample_hg(d,sc.w);
-                // 环境和自发光几何仍只有相函数采样，不削减其权重。
+                let nd = sample_hg(d, sc.w);
+                if (has(F_INST) && emitters_on()) {
+                    mis_x = o;
+                    mis_n = vec3<f32>(0.0);
+                    let rd = rng_sub(rng_dim(D_VOL_LIGHT), 0x411u);
+                    let pick = emitter_draw(o, mis_n, rd);
+                    let es = sample_emitter_point(o, pick, rd);
+                    if (es.pdf_w > 0.0) {
+                        // 必须首先命中抽取的那一片，不能缩短阴影线段而漏掉贴近光源的界面。
+                        let endpoint = trace(o, es.l, INF, TRACE_CLOSEST);
+                        if (hit_emitter_index(endpoint) == bitcast<u32>(pick.e.x)) {
+                            let tr_rgb = exp(-(absorption + sc.xyz) * es.dist);
+                            let ph = hg_phase(sc.w, dot(d, es.l));
+                            // RGB 等概率自由程的未碰撞质量乘方向密度；轮盘是独立补偿。
+                            let alt = ph * dot(tr_rgb, vec3<f32>(1.0 / 3.0));
+                            radiance += thr * es.le * tr_rgb * (ph * es.w * power_heuristic(es.pdf_w, alt));
+                        }
+                    }
+                    pending_phase_pdf = hg_phase(sc.w, dot(d, nd));
+                }
+                d = nd;
+                // 保持环境采样独立，只有下一段的发射面使用上述竞争密度。
                 last_pdf = 0.0; last_surface = vec4<f32>(0.0);
                 specular_bounce = true; straight = false; mirror_path = false; delta_path = false;
                 cone_w += cone_a * flight.distance_m; cone_a += 2.0;
@@ -1283,7 +1307,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (any(s.emissive > vec3<f32>(0.0)) && (s.front || !s.card)) {
             var wgt = 1.0;
             // Behind glass an emitter counts in full: shadow rays toward emitters stop at glass (emitter_tr).
-            if (depth > 0u && !specular_bounce && !behind_glass) {
+            if (incoming_phase_pdf > 0.0) {
+                let tr_rgb = exp(-(absorption + sc.xyz) * hit.t);
+                wgt = emit_mis(hit, d, incoming_phase_pdf * dot(tr_rgb, vec3<f32>(1.0 / 3.0)));
+            } else if (depth > 0u && !specular_bounce && !behind_glass) {
                 wgt = emit_mis(hit, d, last_pdf);
             }
             var c = thr * s.emissive * wgt;

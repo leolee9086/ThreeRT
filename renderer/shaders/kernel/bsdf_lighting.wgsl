@@ -624,14 +624,18 @@ fn emitter_attrs(em: EmitterTri) -> TriAttr {
 // density light sampling has for the point, the probability it picks the emitter (`emitter_pmf`, at the vertex the
 // ray left) over the triangle's area. One it never picks (no entry, no weight: switched off, culled, a procedural
 // surface) is the BSDF ray's alone.
-fn emit_mis(hit: Hit, d: vec3<f32>, pdf: f32) -> f32 {
-    if (is_proc(hit) || !has(F_INST) || !emitters_on()) { return 1.0; }
+fn hit_emitter_index(hit: Hit) -> u32 {
+    if (hit.tri == 0xffffffffu || is_proc(hit) || !has(F_INST) || !emitters_on()) { return NO_EMITTER; }
     // The hit triangle's emitter: its index in its section, counted from the section's first entry (its instance's
     // row's; none: it is not light-sampled).
     let rows = instance_at(hit.inst).info.w;
     let first = row_word(rows, hit.part, 2u);
-    if (first == NO_EMITTER) { return 1.0; }
-    let entry = first + hit_rank(hit, rows);
+    if (first == NO_EMITTER) { return NO_EMITTER; }
+    return first + hit_rank(hit, rows);
+}
+fn emit_mis(hit: Hit, d: vec3<f32>, pdf: f32) -> f32 {
+    let entry = hit_emitter_index(hit);
+    if (entry == NO_EMITTER) { return 1.0; }
     let em = emitter_tri_at(entry);
     let cr = cross(em.e1, em.e2);
     let area = 0.5 * length(cr);
@@ -1231,8 +1235,10 @@ fn sample_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes
 // One emissive triangle point by the emitter CDF (area x emissive-factor luminance); radiance includes the emissive
 // map (coarse mip) and animation, so signs spill their own colours.
 fn sample_emitter(x: vec3<f32>, n: vec3<f32>, rd: u32) -> ES {
+    return sample_emitter_point(x, emitter_draw(x, n, rd), rd);
+}
+fn sample_emitter_point(x: vec3<f32>, pk: EPick, rd: u32) -> ES {
     var r = ES(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, 0.0, 0.0);
-    let pk = emitter_draw(x, n, rd);
     let e = pk.e;
     if (pk.p <= 0.0) { return r; } // switched off (power 0)
     let em = emitter_tri_at(bitcast<u32>(e.x));
