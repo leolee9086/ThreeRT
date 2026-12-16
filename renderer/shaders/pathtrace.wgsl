@@ -886,21 +886,30 @@ fn guides(
     var tau = vec3<f32>(0.0);
     var start = 0.0;
     var lower = 0.0;
+    var blocked = false;
     while (lower < distance_m) {
         let h = trace_interval(x, l, lower, distance_m, TRACE_CLOSEST);
         if (h.tri == 0xffffffffu) { break; }
         if (is_proc(h) || h.t < lower) { return vec3<f32>(0.0); }
         let face = optical_candidate(h, l);
-        if (face.optical_id == 0u) { return vec3<f32>(0.0); }
+        // 直线是发现界面的探针，不是折射后的实际光路。穿过遮挡只为查找
+        // 首个光学面；只有 delta_plane 的双段首命中检查能放行弯折路径。
+        if (face.optical_id == 0u) {
+            if (start > 0.0 || u32(lamp.pos.w) != 1u || lamp.color.w > 0.0) { return vec3<f32>(0.0); }
+            blocked = true;
+            lower = bitcast<f32>(bitcast<u32>(abs(h.t)) + 1u);
+            continue;
+        }
         let mat = material_at(face.optical_id - 1u);
         let layer = InteriorLayer(face.optical_object, face.optical_id, u32(mat.mp[5].w), mat.layer.y);
         let edge = interior_cross(state, layer, face.front);
         if (edge.status != 0u) { return vec3<f32>(0.0); }
         if (edge.eta_i_over_t != 1.0) {
-            if (lower > 0.0 || u32(lamp.pos.w) != 1u || lamp.color.w > 0.0) { return vec3<f32>(0.0); }
+            if (start > 0.0 || u32(lamp.pos.w) != 1u || lamp.color.w > 0.0) { return vec3<f32>(0.0); }
             return delta_plane(x,lamp.pos.xyz,face,-h.t*dot(l,face.ng),interior_top(state).ior,
                 interior_top(edge.after).ior,rate,edge.after,d,g);
         }
+        if (blocked) { return vec3<f32>(0.0); }
         tau += extinction * (h.t - start);
         state = edge.after;
         let current = interior_top(state);
@@ -912,6 +921,7 @@ fn guides(
         start = h.t;
         lower = bitcast<f32>(bitcast<u32>(abs(start)) + 1u);
     }
+    if (blocked) { return vec3<f32>(0.0); }
     return exp(-(tau + extinction * (distance_m - start))) * hg_phase(g, dot(d,l));
 }
 
