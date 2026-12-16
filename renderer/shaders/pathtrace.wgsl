@@ -831,6 +831,38 @@ fn guides(
     direct_store(guide_at(pix) + 1u, vec4<f32>(albedo, dir_pack(normal)));
 }
 
+// 离散灯没有相函数命中项。只跨越不改变方向的界面，折射或拓扑不明时不猜光路。
+// t 始终相对散射点，查询下界前进一个浮点数，积分仍从真实交点开始。
+@if(hwrt && solid_interior) fn interior_delta_tr(x: vec3<f32>, l: vec3<f32>, distance_m: f32, initial: InteriorSet, rate: vec3<f32>) -> vec3<f32> {
+    var state = initial;
+    var extinction = rate;
+    var tau = vec3<f32>(0.0);
+    var start = 0.0;
+    var lower = 0.0;
+    while (lower < distance_m) {
+        let h = trace_interval(x, l, lower, distance_m, TRACE_CLOSEST);
+        if (h.tri == 0xffffffffu) { break; }
+        if (is_proc(h) || h.t < lower) { return vec3<f32>(0.0); }
+        let face = optical_candidate(h, l);
+        if (face.optical_id == 0u) { return vec3<f32>(0.0); }
+        let mat = material_at(face.optical_id - 1u);
+        let layer = InteriorLayer(face.optical_object, face.optical_id, u32(mat.mp[5].w), mat.layer.y);
+        let edge = interior_cross(state, layer, face.front);
+        if (edge.status != 0u || edge.eta_i_over_t != 1.0) { return vec3<f32>(0.0); }
+        tau += extinction * (h.t - start);
+        state = edge.after;
+        let current = interior_top(state);
+        extinction = vec3<f32>(0.0);
+        if (current.medium != 0u) {
+            let m = material_at(current.medium - 1u);
+            extinction = m.mp[5].xyz + m.mp[6].xyz;
+        }
+        start = h.t;
+        lower = bitcast<f32>(bitcast<u32>(abs(start)) + 1u);
+    }
+    return exp(-(tau + extinction * (distance_m - start)));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = P.size.x;
@@ -1099,12 +1131,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (lamp.dir.w == 0.0 && u32(lamp.pos.w) != 3u) {
                         let ls = local_light(lamp, o, vec2<f32>(0.0));
                         if (any(ls.c > vec3<f32>(0.0)) && ls.dist > 1e-6) {
-                            let blocker = trace(o, ls.sl, ls.dist, TRACE_ANY);
-                            if (blocker.tri == 0xffffffffu) {
-                                let transmittance = exp(-(absorption + sc.xyz) * ls.dist);
-                                let density = hg_phase(sc.w, dot(d, ls.sl));
-                                radiance += thr * ls.c * transmittance * (density * f32(local_count));
+                            @if(hwrt) let tr_light = interior_delta_tr(o, ls.sl, ls.dist, interiors, absorption + sc.xyz);
+                            @if(!hwrt) var tr_light = vec3<f32>(0.0);
+                            @if(!hwrt) if (trace(o, ls.sl, ls.dist, TRACE_ANY).tri == 0xffffffffu) {
+                                tr_light = exp(-(absorption + sc.xyz) * ls.dist);
                             }
+                            let density = hg_phase(sc.w, dot(d, ls.sl));
+                            radiance += thr * ls.c * tr_light * (density * f32(local_count));
                         }
                     }
                 }
