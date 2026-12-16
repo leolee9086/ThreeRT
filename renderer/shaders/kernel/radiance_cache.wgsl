@@ -509,7 +509,7 @@ fn fast_cache_reflectance(s: Surface, nov: f32) -> vec3<f32> {
     return r;
 }
 
-struct Fresh { total: vec3<f32>, direct: vec3<f32>, highlight: vec3<f32> };
+struct Fresh { total: vec3<f32>, direct: vec3<f32> };
 
 struct TrainVtx {
     slot: u32,
@@ -551,7 +551,7 @@ fn cache_commit_vtx(vx: TrainVtx, valid_v: bool, adapt: bool, e_in: vec3<f32>) -
 // by a path of `depth` (1 ..= CACHE_DEPTH) vertices, also added to the cache at each of them.
 // `insert`: whether the path's voxels are inserted when absent (training tiles), or only trained when present (a
 // cold pixel's fresh estimate).
-fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert: bool, spec_hit: bool, path_depth: u32) -> Fresh {
+fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert: bool) -> Fresh {
     var vtx0 = TrainVtx(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
     var vtx1 = vtx0;
     let wl = white_lobes();
@@ -564,27 +564,13 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
     var n = 0u;
     // 冷尾只求一次直接光，不是额外的训练顶点。它复用循环内的灯光与阴影遍历，
     // 不申请槽位、不采样 BSDF、不增加 n；2 + depth 正好是上一段命中时的 3 + k。
-    // depth=0 表示只求原始命中的高光。额外一轮不进入训练，也不改变写回的随机维度。
-    var highlight = vec3<f32>(0.0);
-    var done = depth == 0u;
-    var train_depth = cur_depth;
-    for (var k = 0u; k <= depth + 1u; k++) {
-        if (done && !spec_hit) { break; }
-        let terminal = !done && k == depth;
-        var lb = wl;
-        if (done) {
-            train_depth = cur_depth;
-            RNG_PATH = 0u;
-            cur_depth = path_depth;
-            mirror_path = false;
-            s = s0;
-            d = d0;
-            lb = lobes(s, max(dot(s.n, -d), 1e-4));
-        } else { cur_depth = 2u + k; }
+    for (var k = 0u; k <= depth; k++) {
+        cur_depth = 2u + k;
         let v = -d;
+        let terminal = k == depth;
         var vx: TrainVtx;
         var cell0 = 0.0;
-        if (!terminal && !done) {
+        if (!terminal) {
             let lvl0 = i32(floor(cache_raw_lvl(s.p)));
             cell0 = exp2(f32(lvl0));
             let sl = cache_find(cache_key_lvl(s.p, s.ng, lvl0), insert);
@@ -603,16 +589,10 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         }
         lights_only = !terminal;
         nee_alone = terminal;
-        var g = direct_light(s, lb, v);
+        var g = direct_light(s, wl, v);
         nee_alone = false;
         lights_only = false;
-        if (done) {
-            highlight = g;
-            cur_depth = train_depth;
-            RNG_PATH = 1u;
-            break;
-        }
-        if (terminal) { tail = g; done = true; continue; }
+        if (terminal) { tail = g; break; }
         vx.direct = g;
         if (env_sampled()) { g += sample_sky_light(s, wl, v, offset_origin(s.p, s.ng), true); }
         vx.gather = g;
@@ -621,7 +601,7 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         let pdf = pdf_bsdf(s, wl, v, l);
         if (pdf <= 0.0) {
             if (k == 0u) { vtx0 = vx; } else { vtx1 = vx; }
-            done = true; continue;
+            break;
         }
         let o = offset_origin(s.p, s.ng);
         let hit = trace(o, l, INF, TRACE_CLOSEST);
@@ -650,7 +630,7 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         if (miss) {
             vx.gather = g + tr * sky_mis_from(l, pdf, vec4<f32>(s.p, 1.0));
             if (k == 0u) { vtx0 = vx; } else { vtx1 = vx; }
-            done = true; continue;
+            break;
         }
         cur_depth = 3u + k;
         cone = vec2<f32>(cone.x + (cone.y + 2.0) * hit.t, cone.y + 2.0);
@@ -661,7 +641,7 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         vx.gather = g;
         if (s2.card) {
             if (k == 0u) { vtx0 = vx; } else { vtx1 = vx; }
-            done = true; continue;
+            break;
         }
         if (fast_bounce_on()) {
             vx.refl = tr * fast_cache_reflectance(s2, max(dot(s2.n, -l), 1e-4));
@@ -675,13 +655,12 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
             let c = cache_lookup(s2, false, cone.x, fast_bounce_on(), 0x40000010u + k);
             if (c.w >= CACHE_WARM) {
                 tail = c.rgb;
-                done = true; continue;
+                break;
             }
         }
         s = s2;
         d = l;
     }
-    if (depth == 0u) { return Fresh(vec3<f32>(0.0), vec3<f32>(0.0), highlight); }
     // 必须先回传远端辐亮度；不要把两次提交展开成两棵子组原子写回树。
     var e = tail;
     for (var i = 2u; i > 0u; i--) {
@@ -689,7 +668,7 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         if (i == 2u) { vertex = vtx1; }
         e = cache_commit_vtx(vertex, n >= i, adapt, e);
     }
-    return Fresh(e, min(vtx0.direct, e), highlight);
+    return Fresh(e, min(vtx0.direct, e));
 }
 
 // What a live path ends with at its first bounce, surface `s` (reached along d; ray-cone width there + spread; path
@@ -709,7 +688,7 @@ fn cache_end(s: Surface, d: vec3<f32>, cone: vec2<f32>, thr: vec3<f32>, depth: u
     }
     if (train || e.w < CACHE_WARM) {
         // Training tiles trace deep (coherent: whole SIMD groups); scattered cold pixels one vertex.
-        let fresh = cache_train(s, d, cone, select(1u, CACHE_DEPTH, train), train, false, depth);
+        let fresh = cache_train(s, d, cone, select(1u, CACHE_DEPTH, train), train);
         RNG_PATH = 0u;
         if (e.w < CACHE_WARM) { e = vec4<f32>(select(fresh.total, fresh.total - fresh.direct, hit_light), 1.0); }
     }
@@ -856,12 +835,8 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
         s = surface(r2.xyz, r3.xyz, Hit(0.0, r0.w, bitcast<f32>(r1.y), bitcast<f32>(r1.z), r1.x, fl >> 16u), r2.w);
         e = cache_get_cone(s, hit_light, r2.w);
     }
-    let gather = train || e.w < CACHE_WARM;
-    var highlight = vec3<f32>(0.0);
-    if (gather || (need_out && hit_light)) {
-        let steps = select(0u, select(1u, CACHE_DEPTH, train), gather);
-        let fresh = cache_train(s, r3.xyz, vec2<f32>(r2.w, r3.w), steps, train, need_out && hit_light, depth);
-        highlight = fresh.highlight;
+    if (train || e.w < CACHE_WARM) {
+        let fresh = cache_train(s, r3.xyz, vec2<f32>(r2.w, r3.w), select(1u, CACHE_DEPTH, train), train);
         RNG_PATH = 0u;
         if (need_out && e.w < CACHE_WARM) { e = vec4<f32>(select(fresh.total, fresh.total - fresh.direct, hit_light), 1.0); }
     }
@@ -871,7 +846,11 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lb1 = lobes(s, max(dot(s.n, v1), 1e-4));
     var c = thr_v * cache_reflectance(lb1) * e.rgb;
     mirror_path = false;
-    if (hit_light) { c += thr_v * highlight; }
+    if (hit_light) {
+        lights_only = true;
+        c += thr_v * direct_light(s, lb1, v1);
+        lights_only = false;
+    }
     let lum_c = luminance(c);
     if (lum_c > P.misc.x && (fl & DF_STRAIGHT) == 0u) { c *= P.misc.x / lum_c; }
     if (non_finite(c)) { return; }
