@@ -831,9 +831,56 @@ fn guides(
     direct_store(guide_at(pix) + 1u, vec4<f32>(albedo, dir_pack(normal)));
 }
 
-// 离散灯没有相函数命中项。只跨越不改变方向的界面，折射或拓扑不明时不猜光路。
+// 仅求直连首交点所在平面的一条驻光程。两端反查同一折射点，既检查有限面，
+// 也排除两段遮挡。不是曲面多解或多层折射的求解器。
+@if(hwrt && solid_interior) fn delta_plane(x: vec3<f32>, lamp: vec3<f32>, face: OpticalCandidate, a: f32, nr: f32, nl: f32, rate: vec3<f32>, outside: InteriorSet, d: vec3<f32>, g: f32) -> vec3<f32> {
+    let n = -face.ng;
+    let b = dot(lamp-x,n) - a;
+    if (min(a,b) <= 0.0) { return vec3<f32>(0.0); }
+    let lateral = (lamp-x) - (a+b)*n;
+    let rho2 = dot(lateral,lateral);
+    // 切向位移按比例表示，轴上无需归一化零向量。
+    var lo = 0.0; var hi = 1.0;
+    for (var k=0u; k<24u; k++) {
+        let f = (hi+lo)*0.5;
+        let t = 1.0-f;
+        if (nr*f*inverseSqrt(a*a+rho2*f*f) < nl*t*inverseSqrt(b*b+rho2*t*t)) { lo=f; } else { hi=f; }
+    }
+    let q = a*n + (lo+hi)*0.5*lateral;
+    let back = q-(lamp-x);
+    let dr = length(q); let dl = length(back);
+    let lr = q/dr; let ll = back/dl;
+    // 容差只用于核对端点，不缩短遮挡距离。
+    let tol = 4e-6 * max(dr,dl);
+    for (var i=0u; i<2u; i++) {
+        let ray = select(lr,ll,i==1u);
+        let dist = select(dr,dl,i==1u);
+        let h = trace(select(x,lamp,i==1u),ray,dist+tol,TRACE_CLOSEST);
+        if (h.tri == 0xffffffffu || is_proc(h) || abs(h.t-dist)>tol) { return vec3<f32>(0.0); }
+        let f = optical_candidate(h,ray);
+        if (f.optical_object != face.optical_object || f.optical_id != face.optical_id ||
+            f.front != (face.front != (i==1u)) || length(f.ng-select(-n,n,i==1u))>1e-5) { return vec3<f32>(0.0); }
+    }
+    let cr = a/dr; let cl = b/dl;
+    let spread = dr/nr + dl/nl;
+    let slope = dr/(nr*cr*cr) + dl/(nl*cl*cl);
+    let jac = 1.0/(nl*nl*cl*cr*spread*slope);
+    let rs = (nl*cl-nr*cr)/(nl*cl+nr*cr);
+    let rp = (nr*cl-nl*cr)/(nr*cl+nl*cr);
+    var tau = dr*rate;
+    let layer = interior_top(outside);
+    if (layer.medium != 0u) {
+        let m = material_at(layer.medium-1u);
+        tau += dl*(m.mp[5].xyz+m.mp[6].xyz);
+    }
+    // local_light 已有原直线距离平方的倒数，替换而非叠加；J 已含折射率变化。
+    let correction = max(dot(lamp-x,lamp-x),1e-8)*jac*(1.0-0.5*(rs*rs+rp*rp));
+    return exp(-tau)*(correction*hg_phase(g,dot(d,lr)));
+}
+
+// 等折射率段沿原直线积分；异折射率仅支持单界面、无范围裁剪的各向同性点灯。
 // t 始终相对散射点，查询下界前进一个浮点数，积分仍从真实交点开始。
-@if(hwrt && solid_interior) fn interior_delta_tr(x: vec3<f32>, l: vec3<f32>, distance_m: f32, initial: InteriorSet, rate: vec3<f32>) -> vec3<f32> {
+@if(hwrt && solid_interior) fn interior_delta_factor(x: vec3<f32>, l: vec3<f32>, distance_m: f32, initial: InteriorSet, rate: vec3<f32>, lamp: Light, d: vec3<f32>, g: f32) -> vec3<f32> {
     var state = initial;
     var extinction = rate;
     var tau = vec3<f32>(0.0);
@@ -848,7 +895,12 @@ fn guides(
         let mat = material_at(face.optical_id - 1u);
         let layer = InteriorLayer(face.optical_object, face.optical_id, u32(mat.mp[5].w), mat.layer.y);
         let edge = interior_cross(state, layer, face.front);
-        if (edge.status != 0u || edge.eta_i_over_t != 1.0) { return vec3<f32>(0.0); }
+        if (edge.status != 0u) { return vec3<f32>(0.0); }
+        if (edge.eta_i_over_t != 1.0) {
+            if (lower > 0.0 || u32(lamp.pos.w) != 1u || lamp.color.w > 0.0) { return vec3<f32>(0.0); }
+            return delta_plane(x,lamp.pos.xyz,face,-h.t*dot(l,face.ng),interior_top(state).ior,
+                interior_top(edge.after).ior,rate,edge.after,d,g);
+        }
         tau += extinction * (h.t - start);
         state = edge.after;
         let current = interior_top(state);
@@ -860,7 +912,7 @@ fn guides(
         start = h.t;
         lower = bitcast<f32>(bitcast<u32>(abs(start)) + 1u);
     }
-    return exp(-(tau + extinction * (distance_m - start)));
+    return exp(-(tau + extinction * (distance_m - start))) * hg_phase(g, dot(d,l));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -1131,13 +1183,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (lamp.dir.w == 0.0 && u32(lamp.pos.w) != 3u) {
                         let ls = local_light(lamp, o, vec2<f32>(0.0));
                         if (any(ls.c > vec3<f32>(0.0)) && ls.dist > 1e-6) {
-                            @if(hwrt) let tr_light = interior_delta_tr(o, ls.sl, ls.dist, interiors, absorption + sc.xyz);
+                            @if(hwrt) let tr_light = interior_delta_factor(o, ls.sl, ls.dist, interiors, absorption + sc.xyz, lamp, d, sc.w);
                             @if(!hwrt) var tr_light = vec3<f32>(0.0);
                             @if(!hwrt) if (trace(o, ls.sl, ls.dist, TRACE_ANY).tri == 0xffffffffu) {
-                                tr_light = exp(-(absorption + sc.xyz) * ls.dist);
+                                tr_light = exp(-(absorption + sc.xyz) * ls.dist) * hg_phase(sc.w, dot(d, ls.sl));
                             }
-                            let density = hg_phase(sc.w, dot(d, ls.sl));
-                            radiance += thr * ls.c * tr_light * (density * f32(local_count));
+                            radiance += thr * ls.c * tr_light * f32(local_count);
                         }
                     }
                 }
