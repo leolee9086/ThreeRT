@@ -1405,6 +1405,12 @@ pub fn build_material(id: u32, m: &desc::Material, textures: &HashMap<u32, world
         mp: [[0.0; 4]; 8],
         mt: [-1; 8],
     };
+    if let Some(v) = m.interior {
+        anyhow::ensure!(m.shader.is_none() && !m.transparent && m.transmission == Some(1.0)
+            && m.ior.unwrap_or(1.5).is_finite() && m.ior.unwrap_or(1.5) >= 1.0,
+            "材质 {id} 的显式介质需要独立纯透射边界和有效折射率");
+        encode_interior(&mut gm, v).with_context(|| format!("材质 {id}"))?;
+    }
     if let Some(sh) = &m.shader {
         apply_shader(&mut gm, sh, shaders, tex).with_context(|| format!("material {id}"))?;
     }
@@ -1626,6 +1632,7 @@ pub fn preset_of(w: &World, presets_dir: &Path, overrides: Option<&serde_json::V
 }
 
 pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&serde_json::Value>) -> Result<Scene> {
+    validate_interiors(w, false)?;
     let t0 = web_time::Instant::now();
     let st = &w.settings;
     let preset = preset_of(w, presets_dir, overrides)?;
@@ -2680,13 +2687,62 @@ pub fn section_rows(sections: &[Section], mats: &[u32], materials: &[GpuMaterial
     sections.iter().map(|s| row_of(mats[(s.slot as usize).min(mats.len() - 1)], materials)).collect()
 }
 
+/// 在消费变更、修改设备或上传数据之前检查候选世界。错误时保留整批编辑供修正。
+pub(crate) fn validate_interiors(w: &World, editing: bool) -> Result<()> {
+    let c = &w.changes;
+    if editing && !(c.structural || c.edits() || !c.materials.is_empty() || !c.new_materials.is_empty()) { return Ok(()); }
+    let optical = |id: &u32| w.materials.get(id).is_some_and(|m| m.interior.is_some());
+    if !w.materials.values().any(|m| m.interior.is_some()) { return Ok(()); }
+    for (&id, m) in &w.materials {
+        if m.interior.is_none() { continue; }
+        // 显式介质不允许纹理；验证不读取资源，也不分配贴图槽。
+        build_material(id, m, &w.textures, &HashMap::new(), &mut |_, _| anyhow::bail!("介质材质 {id} 不接受贴图"))?;
+    }
+    for (&id, object) in &w.objects {
+        let (geometry, slots): (u32, &[u32]) = match &object.kind {
+            Kind::Mesh { geometry, material, materials, .. } => {
+                let g = w.geometries.get(geometry);
+                let grouped = g.is_some_and(|g| by_groups(g, materials.len()));
+                (*geometry, if grouped { materials } else { std::slice::from_ref(material) })
+            }
+            Kind::Instanced { geometry, procedural: false, materials, .. } => (*geometry, &materials[..materials.len().min(1)]),
+            Kind::Instanced { materials, .. } | Kind::Procedural { materials, .. } => {
+                anyhow::ensure!(!materials.iter().any(optical), "对象 {id} 的程序几何不支持闭合介质");
+                continue;
+            }
+            Kind::Particles { material, .. } | Kind::GpuParticles { material, .. } => {
+                anyhow::ensure!(!optical(material), "粒子对象 {id} 不支持闭合介质");
+                continue;
+            }
+            _ => continue,
+        };
+        // 初次建场在实际三角池中检查。编辑只重验受影响的几何和材质绑定。
+        if !editing || !slots.iter().any(optical) { continue; }
+        if !c.structural && !c.added.contains(&id) && !c.geometries.contains(&geometry)
+            && !slots.iter().any(|s| c.materials.contains(s) || c.new_materials.contains(s)) { continue; }
+        let g = w.geometries.get(&geometry).ok_or_else(|| anyhow!("介质对象 {id} 缺少几何 {geometry}"))?;
+        let d = section_mesh(g, slots.len() > 1, 0, 0, false);
+        check_section_interiors(&d.mesh, &d.sections, &d.tris, |_, s| {
+            let mat = slots[(s.slot as usize).min(slots.len() - 1)];
+            optical(&mat).then_some(mat)
+        }).with_context(|| format!("介质对象 {id}"))?;
+    }
+    Ok(())
+}
+
 /// 使用最终绘制的分段和实例材质行；不重新解释重叠分组或未绘制的面。
 /// 同材质可以跨段闭合，不同材质不能互相补洞。仅在组装阶段按分段顺序调用。
 fn check_mesh_interiors(mesh: &InstMesh, sections: &[Section], pool: &[[Vec3A; 3]], rows: &[Row], materials: &[GpuMaterial]) -> Result<()> {
+    check_section_interiors(mesh, sections, pool, |i, _| {
+        let mat = row_material(&rows[i]);
+        (materials[mat as usize].tex1[2] & MAT_INTERIOR != 0).then_some(mat)
+    })
+}
+
+fn check_section_interiors(mesh: &InstMesh, sections: &[Section], pool: &[[Vec3A; 3]], optical: impl Fn(usize, &Section) -> Option<u32>) -> Result<()> {
     let mut boundaries = std::collections::BTreeMap::<u32, crate::interior_boundary::Boundary>::new();
-    for (section, row) in mesh.sections(sections).iter().zip(rows) {
-        let mat = row_material(row);
-        if materials[mat as usize].tex1[2] & MAT_INTERIOR == 0 { continue; }
+    for (i, section) in mesh.sections(sections).iter().enumerate() {
+        let Some(mat) = optical(i, section) else { continue; };
         let boundary = boundaries.entry(mat).or_default();
         let first = mesh.first as usize + section.first as usize;
         for tri in &pool[first..first + section.count as usize] {

@@ -1,5 +1,31 @@
 use super::*;
 
+pub(super) fn box_geom(hx: f32, hy: f32, hz: f32) -> Geometry {
+    // Closed 6-face outward-normals box `[-hx..hx] x [-hy..hy] x [-hz..hz]`.
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+        ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+        ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+        ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+        ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+        ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+    ];
+    let mut positions = Vec::with_capacity(72);
+    let mut normals = Vec::with_capacity(72);
+    let mut uvs = Vec::with_capacity(48);
+    let mut indices = Vec::with_capacity(36);
+    for (fi, (n, vs)) in faces.iter().enumerate() {
+        let base = (fi * 4) as u32;
+        for (vi, v) in vs.iter().enumerate() {
+            positions.extend_from_slice(v);
+            normals.extend_from_slice(n);
+            uvs.extend_from_slice(&[if vi == 1 || vi == 2 { 1.0 } else { 0.0 }, if vi >= 2 { 1.0 } else { 0.0 }]);
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+}
+
 /// One emissive wall 50 m before a camera at `at`, in a scene with room for edits (its top-level structure has empty
 /// slots): the picture after 16 frames. Wherever the camera stands it sees the wall: at the world's origin too, where
 /// an empty slot must not stand in a ray's way.
@@ -628,31 +654,6 @@ fn multi_interface_glass_chain_and_deflection_fallback() {
     let open_with = |w: &World, approx: Option<u32>, sz: (u32, u32)| {
         gpu::Gpu::new_with(gpu::GpuOptions { approx, ..Default::default() })
             .and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, sz.0, sz.1))
-    };
-    let box_geom = |hx: f32, hy: f32, hz: f32| -> Geometry {
-        // Closed 6-face outward-normals box `[-hx..hx] x [-hy..hy] x [-hz..hz]`.
-        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
-            ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
-            ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
-            ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
-            ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
-            ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
-            ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
-        ];
-        let mut positions = Vec::with_capacity(72);
-        let mut normals = Vec::with_capacity(72);
-        let mut uvs = Vec::with_capacity(48);
-        let mut indices = Vec::with_capacity(36);
-        for (fi, (n, vs)) in faces.iter().enumerate() {
-            let base = (fi * 4) as u32;
-            for (vi, v) in vs.iter().enumerate() {
-                positions.extend_from_slice(v);
-                normals.extend_from_slice(n);
-                uvs.extend_from_slice(&[if vi == 1 || vi == 2 { 1.0 } else { 0.0 }, if vi >= 2 { 1.0 } else { 0.0 }]);
-            }
-            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
-        Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
     };
 
     // 1. Solid 2-face glass slab (and 4-face double glazing) in front of movable wall at z = 0, bright sign behind camera at z = 7.

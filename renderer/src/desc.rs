@@ -300,6 +300,9 @@ pub struct Material {
     #[serde(default)]
     pub transmission_map: Option<u32>,
     pub ior: Option<f32>,
+    /// 仅闭合三角网格可显式声明内部介质，不从透射或透明度推断。
+    #[serde(default)]
+    pub interior: Option<Interior>,
     pub double_sided: bool,
     /// Alpha cutout threshold on base-colour alpha x opacity (None = opaque).
     pub alpha_test: Option<f32>,

@@ -728,6 +728,7 @@ impl LiveCore {
     /// the GPU scene from the world (history survives, validated per pixel by depth / normal). Returns true on a
     /// rebuild.
     pub fn commit(&mut self, world: &mut World) -> Result<bool> {
+        scene::validate_interiors(world, true)?;
         self.cpu_skin_ms = 0.0;
         self.cpu_upload_ms = 0.0;
         self.gpu_blas_ms = 0.0;
@@ -753,6 +754,13 @@ impl LiveCore {
             }
         }
         let mut changes = world.take_changes();
+        // 介质系数变化不改变深度或法线，不能依赖几何重投影发现旧散射历史。
+        let medium_changed = changes.materials.iter().any(|id| {
+            world.materials.get(id).is_some_and(|m| m.interior.is_some())
+                || self.sc.tables.retained.materials.get(id).is_some_and(|&index| {
+                    self.sc.tables.materials[index as usize].tex1[2] & scene::MAT_INTERIOR != 0
+                })
+        });
         if !changes.any() {
             return Ok(false);
         }
@@ -1155,6 +1163,7 @@ impl LiveCore {
         if d.materials || d.lights || d.objects || changes.environment {
             self.lit_changed = self.frame.max(1);
         }
+        if medium_changed { self.reset_history(); }
         // (A new cloud cover re-bakes the sky and dims the sun as a sun move does.)
         if changes.sun || self.env.settings.cloud_cover != self.env.sky.cover {
             self.env.sky.cover = self.env.settings.cloud_cover;

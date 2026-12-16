@@ -1124,6 +1124,52 @@ fn screen_world() -> World {
     w
 }
 
+#[test]
+#[ignore = "requires native hardware ray queries"]
+fn fixed_view_interior_edit_recovery() {
+    let g = gpu::Gpu::new().unwrap().into_fixed_view().unwrap();
+    let main = g.fixed_view().unwrap().main.clone();
+    let passes = g.fixed_view().unwrap().passes.clone();
+    let mut w = screen_world();
+    let slab = super::pipeline_radiance::box_geom(0.9, 0.9, 0.2);
+    w.set_geometry(77, slab.clone()).unwrap();
+    w.set_object(45, "solid".into(), None, Kind::Mesh { geometry: 77, material: 66, own_blas: true, materials: vec![] }, true, false).unwrap();
+    w.set_transform(45, Vec3::new(0., 0., 2.), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    let mut m = screen_material(true);
+    m.color = [1.; 3];
+    let clear = crate::desc::Interior { absorption: [0.; 3], scattering: [0.; 3], g: 0., priority: 2 };
+    m.interior = Some(clear);
+    w.set_material(66, m.clone());
+    eprintln!("fixed_edit_begin");
+    let mut live = LiveCore::new(g, &w, Path::new("."), &crate::default_presets_dir(), 96, 54).unwrap();
+    w.take_changes();
+    let initial = picture(&mut live, 256);
+    let mut broken = slab.clone();
+    broken.indices.truncate(33);
+    w.set_geometry(77, broken).unwrap();
+    let err = live.commit(&mut w).unwrap_err();
+    assert!(format!("{err:#}").contains("介质对象 45"), "{err:#}");
+    assert!(w.changes.geometries.contains(&77));
+    w.set_geometry(77, slab).unwrap();
+    live.commit(&mut w).unwrap();
+    let mut last = initial.clone();
+    for medium in [crate::desc::Interior { absorption: [10., 1., 0.], ..clear },
+        crate::desc::Interior { scattering: [6.; 3], g: 0.5, ..clear }, clear] {
+        m.interior = Some(medium);
+        w.set_material(66, m.clone());
+        let rebuilt = live.commit(&mut w).unwrap();
+        let img = picture(&mut live, 256);
+        let delta = apart(&last, &img);
+        let baseline = apart(&initial, &img);
+        eprintln!("fixed_edit {medium:?} rebuilt={rebuilt} delta={delta} initial_delta={baseline}");
+        assert_eq!(main, live.g.fixed_view().unwrap().main);
+        assert_eq!(passes, live.g.fixed_view().unwrap().passes);
+        assert!(delta > 0.5);
+        if medium == clear { assert!(baseline < 0.5); }
+        last = img;
+    }
+}
+
 // 将同一受光场景用于固定设备验收。不能跳过设备初始化错误或用缓存命中代替句柄身份。
 #[test]
 #[ignore = "requires native hardware ray queries"]
