@@ -100,8 +100,10 @@ impl Gpu {
         let code = kernel_wgsl(&self.source, &v);
         let module = unsafe { self.device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor {
             label: Some("view-runtime"), source: wgpu::ShaderSource::Wgsl(code.into()) }, kernel_checks()) };
-        let mut entries = vec!["main", "first_hit", "direct", "surface_guides", "guides", "media_train", "media_composite", "cache_resolve"];
+        // 固定设备任务按实测编译成本从重到轻取用。顺序只影响调度，不按场景裁剪入口。
+        let mut entries = vec!["main"];
         if !self.merged { entries.push("finish"); }
+        entries.extend(["media_train", "direct", "guides", "surface_guides", "first_hit", "media_composite", "cache_resolve"]);
         if self.is_native_tier() { entries.extend(["direct_temporal", "indirect_temporal", "indirect_spatial"]); }
         let cache = self.cache();
         let make = |entry: &'static str| {
@@ -116,7 +118,7 @@ impl Gpu {
         // 用有界的线程池并行驱动编译，不拿设备目录锁，不阻塞窗口。
         use rayon::prelude::*;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
-        let mut passes: std::collections::HashMap<_, _> = pool.install(|| entries.into_par_iter().map(make).collect());
+        let mut passes: std::collections::HashMap<_, _> = pool.install(|| entries.into_iter().par_bridge().map(make).collect());
         let main = passes.remove("main").expect("fixed main");
         // 发光面与蒙皮可在任何编辑中出现；不能等第一个使用者触发编译。
         self.emitter_fill_pipeline();
