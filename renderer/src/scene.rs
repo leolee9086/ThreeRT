@@ -2775,7 +2775,9 @@ pub fn emissive(g: &GpuMaterial) -> bool {
 /// 2 glass (shadow rays pass). A material function or emission is no class: the kernel places a
 /// function's inputs by the instance (`mat_in_at`), and the light list has an instance's emitters.
 pub fn mesh_class(g: &GpuMaterial) -> u32 {
-    if g.layer[0] > 0.0 {
+    // 闭合介质的透射由主路径或显式折射连接积分。普通直线阴影不能跳过
+    // 界面再把同一束天空光加一次；仅无显式内部的透射材质使用 ROW_GLASS。
+    if g.layer[0] > 0.0 && g.tex1[2] & MAT_INTERIOR == 0 {
         2
     } else {
         u32::from(g.uv2[3] != 0.0)
@@ -2896,6 +2898,8 @@ fn interior_gltf_requires_explicit_solid_boundary() {
     };
     let solid = load(0.1, true).unwrap();
     assert_ne!(solid.tex1[2] & MAT_INTERIOR, 0);
+    assert_eq!(mesh_class(&solid), 0, "实体界面须阻断普通直线阴影");
+    assert_eq!(mesh_class(&load(0.1, false).unwrap()), 2, "普通透射保持原分类");
     assert_eq!(solid.mp[5], [1.0, 2.0, 3.0, 7.0]);
     assert_eq!(solid.mp[6], [4.0, 5.0, 6.0, 0.5]);
     assert!(load(0.0, true).is_err());
