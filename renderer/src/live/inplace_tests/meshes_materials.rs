@@ -1,5 +1,51 @@
 use super::*;
 
+// 较粗的金属板反射相机背后的墙；直接读延迟队列，不能只从材质猜测分支覆盖。
+#[test]
+#[ignore = "requires native hardware ray queries"]
+fn fixed_view_reflection_finish() {
+    let mut w = world();
+    let mut metal = w.materials[&1].clone();
+    metal.metalness = 1.0;
+    metal.roughness = 0.18;
+    w.set_material(77, metal);
+    w.set_object(10, "reflector".into(), None, Kind::Mesh { geometry: 2, material: 77, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(10, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::splat(4.)).unwrap();
+    w.set_object(78, "receiver".into(), None, Kind::Mesh { geometry: 2, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(78, Vec3::new(0., 0., 6.), glam::Quat::from_rotation_y(std::f32::consts::PI), Vec3::splat(12.)).unwrap();
+    let g = gpu::Gpu::new().unwrap().into_fixed_view().unwrap();
+    let mut live = LiveCore::new(g, &w, Path::new("."), &crate::default_presets_dir(), 640, 360).unwrap();
+    picture(&mut live, 32);
+    for i in 0..7 {
+        let t = std::time::Instant::now();
+        let img = picture(&mut live, 32);
+        eprintln!("reflect_batch={i} ms_frame={:.4}", t.elapsed().as_secs_f64() * 1000. / 32.);
+        if let Some(dir) = std::env::var_os("THREERT_REFLECTION_AUDIT") {
+            std::fs::write(Path::new(&dir).join(format!("{i}.bgra")), img).unwrap();
+        }
+    }
+    // Deferred：16 字节计数头，之后每条六个 vec4，首向量 y 为 DF_* 标志。
+    let out = &live.targets.kernel.deferred.as_ref().unwrap().buffer;
+    let d = &live.g.device;
+    let to = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: out.size(), usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let mut e = d.create_command_encoder(&Default::default());
+    e.copy_buffer_to_buffer(out, 0, &to, 0, out.size());
+    live.g.queue.submit([e.finish()]);
+    to.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let mapped = to.slice(..).get_mapped_range().unwrap();
+    let count = u32::from_le_bytes(mapped[..4].try_into().unwrap()) as usize;
+    assert!(count <= (mapped.len()-16)/96);
+    let mut hits = [0usize; 2];
+    for rec in mapped[16..].chunks_exact(96).take(count) {
+        let flags = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+        if flags & 6 == 6 { hits[(flags & 1) as usize] += 1; }
+    }
+    eprintln!("reflect_records={count} nontrain={} train={}", hits[0], hits[1]);
+    assert!(hits.iter().all(|&n| n > 0));
+}
+
+
 /// A material that starts emitting in place lights the instances of the meshes that have it as a build lights them: a
 /// mesh of that material alone that two objects share, one of them movable (and moved afterwards: its new emitters
 /// follow it), a mesh of two materials of which the other emitted already (its instance's run of the light list

@@ -719,7 +719,9 @@ impl KernelBufs {
 
 /// `finish`'s buffer for `records` pixels: their count (16 bytes, cleared before each sample), then the records.
 pub fn deferred_buffer(d: &wgpu::Device, records: u64) -> Buf {
-    Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some("deferred"), size: 16 + records.max(1) * DEFERRED_BYTES, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }))
+    let mut usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+    if cfg!(test) { usage |= wgpu::BufferUsages::COPY_SRC; }
+    Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some("deferred"), size: 16 + records.max(1) * DEFERRED_BYTES, usage, mapped_at_creation: false }))
 }
 
 /// Native tier's reservoir buffer (`merged::RESERVOIRS_BINDING`) for `vecs` vec4s.
