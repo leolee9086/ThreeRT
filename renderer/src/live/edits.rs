@@ -2588,6 +2588,9 @@ impl LiveCore {
     /// Emitters moved (their instances did, `fill_moved`): the light tree's moving subtree refit around them, its
     /// nodes and the root uploaded (`ltree::LightTree::refit_moving`).
     pub(super) fn move_emitters(&mut self) {
+        // 实例面积、位置或采样表索引已变。旧直接光样本权重对应前一版几何；
+        // 仅本帧拒绝历史候选，仍生成新样本。此操作也适用于没有光树的小灯组。
+        self.lreuse_fresh = true;
         let tables = &mut self.sc.tables;
         let tris = &tables.emitter_tris;
         let (q, heap) = (&self.g.queue, &self.sc.up.heap);
