@@ -1086,17 +1086,7 @@ fn a_material_of_world_space_triangles_changes_by_a_rebuild() {
 fn a_material_turned_glass_stops_casting_its_shadow_in_place() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
-    let screen = |glass: bool| {
-        let mut m = serde_json::json!({ "name": "m", "color": [0.9, 0.9, 0.9], "opacity": 1, "metalness": 0, "roughness": if glass { 0.0 } else { 1.0 }, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true });
-        if glass {
-            m.as_object_mut().unwrap().extend(serde_json::json!({ "transmission": 1, "ior": 1.5 }).as_object().unwrap().clone());
-        }
-        serde_json::from_value::<crate::desc::Material>(m).unwrap()
-    };
-    let mut w = world();
-    w.set_material(66, screen(false));
-    w.set_object(45, "screen".into(), None, Kind::Mesh { geometry: 2, material: 66, own_blas: false, materials: vec![] }, true, false).unwrap();
-    w.set_transform(45, Vec3::new(0.3, 0.0, 0.5), glam::Quat::IDENTITY, Vec3::splat(0.5)).unwrap();
+    let mut w = screen_world();
     let mut live = match open(&w) {
         Ok(c) => c,
         Err(e) => return eprintln!("skipped: {e}"),
@@ -1105,7 +1095,7 @@ fn a_material_turned_glass_stops_casting_its_shadow_in_place() {
     let casts = |c: &LiveCore| c.sc.instances.iter().find(|i| i.name == "screen").expect("the screen is an instance").cast_shadow;
     let mut last = picture(&mut live, 64);
     for glass in [true, false, true] {
-        w.set_material(66, screen(glass));
+        w.set_material(66, screen_material(glass));
         let what = if glass { "the screen's material turns glass" } else { "it is plain again" };
         assert!(!live.commit(&mut w).unwrap(), "{what}: in place ({:?})", live.fallback);
         assert_eq!(casts(&live), !glass, "{what}: whether it casts a shadow");
@@ -1115,6 +1105,55 @@ fn a_material_turned_glass_stops_casting_its_shadow_in_place() {
         assert!(apart(&a, &b) < 0.5, "{what}: the picture is {:.2} steps from a build's", apart(&a, &b));
         assert!(apart(&last, &a) > 0.5, "{what}: it is in the picture ({:.2} steps)", apart(&last, &a));
         last = a;
+    }
+}
+
+fn screen_material(glass: bool) -> crate::desc::Material {
+    let mut m = serde_json::json!({ "name": "m", "color": [0.9, 0.9, 0.9], "opacity": 1, "metalness": 0, "roughness": if glass { 0.0 } else { 1.0 }, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true });
+    if glass {
+        m.as_object_mut().unwrap().extend(serde_json::json!({ "transmission": 1, "ior": 1.5 }).as_object().unwrap().clone());
+    }
+    serde_json::from_value::<crate::desc::Material>(m).unwrap()
+}
+
+fn screen_world() -> World {
+    let mut w = world();
+    w.set_material(66, screen_material(false));
+    w.set_object(45, "screen".into(), None, Kind::Mesh { geometry: 2, material: 66, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(45, Vec3::new(0.3, 0.0, 0.5), glam::Quat::IDENTITY, Vec3::splat(0.5)).unwrap();
+    w
+}
+
+// 将同一受光场景用于固定设备验收。不能跳过设备初始化错误或用缓存命中代替句柄身份。
+#[test]
+#[ignore = "requires native hardware ray queries"]
+fn fixed_view_glass_edits_reuse_pipelines() {
+    let g = gpu::Gpu::new().unwrap().into_fixed_view().unwrap();
+    let set = g.fixed_view().unwrap();
+    let main = set.main.clone();
+    let passes = set.passes.clone();
+    let post = set.post.clone();
+    let mut w = screen_world();
+    eprintln!("fixed_edit_begin");
+    let mut live = LiveCore::new(g, &w, Path::new("."), &crate::default_presets_dir(), 96, 54).unwrap();
+    w.take_changes();
+    let initial = picture(&mut live, 64);
+    let mut last = initial.clone();
+    for glass in [true, false] {
+        w.set_material(66, screen_material(glass));
+        assert!(!live.commit(&mut w).unwrap(), "unexpected rebuild: {:?}", live.fallback);
+        let screen = live.sc.instances.iter().find(|i| i.name == "screen").unwrap();
+        assert_eq!(screen.cast_shadow, !glass);
+        forget(&mut live);
+        let img = picture(&mut live, 64);
+        let set = live.g.fixed_view().unwrap();
+        assert_eq!(main, set.main);
+        assert_eq!(passes, set.passes);
+        assert!(std::sync::Arc::ptr_eq(&post, &live.passes));
+        eprintln!("fixed_edit glass={glass} delta={} initial_delta={}", apart(&last, &img), apart(&initial, &img));
+        assert!(apart(&last, &img) > 0.5);
+        if !glass { assert!(apart(&initial, &img) < 0.5); }
+        last = img;
     }
 }
 
@@ -1337,5 +1376,4 @@ fn thin_walled_glass_and_unmapped_emission_preserve_straight_rays_and_display_br
         "the wall is lit alike by the emitter with `toneMapped: false` and without"
     );
 }
-
 
