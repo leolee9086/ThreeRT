@@ -572,7 +572,7 @@ fn dynamic_resolution_rises_to_the_range_of_the_method_asked_for() {
 }
 
 /// A world texture of `width` x `height` pixels: a checker of `a` and `b`, `cell` pixels a square.
-fn checker(width: u32, height: u32, cell: u32, a: [u8; 3], b: [u8; 3]) -> crate::world::Texture {
+pub(super) fn checker(width: u32, height: u32, cell: u32, a: [u8; 3], b: [u8; 3]) -> crate::world::Texture {
     let rgba: Vec<u8> = (0..width * height).flat_map(|k| if (k % width / cell + k / width / cell) % 2 == 0 { [a[0], a[1], a[2], 255] } else { [b[0], b[1], b[2], 255] }).collect();
     crate::world::Texture { source: crate::world::TextureSource::Pixels { width, height, rgba: std::sync::Arc::new(rgba) }, srgb: true, wrap: true, repeat: [1.0, 1.0], offset: [0.0, 0.0] }
 }
@@ -1776,4 +1776,3 @@ fn the_gpu_weighs_the_emitters_as_the_cpu_does() {
 fn the_gpu_weighs_the_emitters_as_the_cpu_does_without_a_tree() {
     weights_on_the_gpu(100);
 }
-

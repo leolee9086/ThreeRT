@@ -1155,6 +1155,50 @@ fn fixed_view_glass_edits_reuse_pipelines() {
         if !glass { assert!(apart(&initial, &img) < 0.5); }
         last = img;
     }
+
+    // 贴图资源和灯的拓扑改变允许场景重建，但不能替换设备、重新编译或丢失可见变化。
+    let mut check = |world: &mut World, label: &str, restored: bool| {
+        let rebuilt = live.commit(world).unwrap();
+        forget(&mut live);
+        let img = picture(&mut live, 64);
+        let set = live.g.fixed_view().unwrap();
+        assert_eq!(main, set.main);
+        assert_eq!(passes, set.passes);
+        assert!(std::sync::Arc::ptr_eq(&post, &live.passes));
+        let delta = apart(&last, &img);
+        let baseline = apart(&initial, &img);
+        eprintln!("fixed_edit {label} rebuilt={rebuilt} delta={delta} initial_delta={baseline}");
+        assert!(delta > 0.5, "{label}: no visible change");
+        if restored { assert!(baseline < 0.5, "{label}: stale output"); }
+        last = img;
+    };
+    w.set_texture(70, super::assets_media::checker(4, 4, 2, [10, 25, 210], [10, 25, 210])).unwrap();
+    let mut mapped = screen_material(false);
+    mapped.map = Some(70);
+    w.set_material(66, mapped);
+    check(&mut w, "map_on", false);
+    w.set_material(66, screen_material(false));
+    check(&mut w, "map_off", true);
+    let sun = serde_json::from_value(serde_json::json!({"type":"directional", "color":[0.1,0.3,1.0], "castShadow":true, "intensity":8.0, "angularDiameter":0.5})).unwrap();
+    w.set_object(71, "extra".into(), None, Kind::Light(sun), true, false).unwrap();
+    w.set_transform(71, Vec3::ZERO, glam::Quat::from_rotation_x(-0.4), Vec3::ONE).unwrap();
+    check(&mut w, "sun_on", false);
+    w.remove(71);
+    check(&mut w, "sun_off", true);
+    let original = w.environment.clone();
+    for (label, color) in [("hdr_warm", [4.0, 0.2, 0.1, 1.0]), ("hdr_cool", [0.1, 0.2, 4.0, 1.0])] {
+        w.set_texture(72, crate::world::Texture {
+            source: crate::world::TextureSource::HdrPixels { width: 16, height: 8, flip_y: false, rgba: std::sync::Arc::new(vec![color; 128]) },
+            srgb: false, wrap: true, repeat: [1.0; 2], offset: [0.0; 2],
+        }).unwrap();
+        let mut environment = original.clone();
+        environment.sky = crate::desc::Sky::Hdri { texture: 72, intensity: 1.0, rotation: 0.0, sky_light_intensity: 1.0 };
+        environment.background = None;
+        w.set_environment(environment);
+        check(&mut w, label, false);
+    }
+    w.set_environment(original);
+    check(&mut w, "hdr_off", true);
 }
 
 #[test]
@@ -1376,4 +1420,3 @@ fn thin_walled_glass_and_unmapped_emission_preserve_straight_rays_and_display_br
         "the wall is lit alike by the emitter with `toneMapped: false` and without"
     );
 }
-
