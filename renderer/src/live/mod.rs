@@ -198,6 +198,8 @@ struct LiveParams {
     lens2: [f32; 4],
     /// Lens dirt linear RGB tint, -.
     lens3: [f32; 4],
+    /// 工作块原点和完整画幅；普通视口为 [0, 0, w, h]。
+    film: [u32; 4],
 }
 
 /// Resampling candidates a vertex the camera sees takes from its pixel's light tile, beside the kernel's RIS_M

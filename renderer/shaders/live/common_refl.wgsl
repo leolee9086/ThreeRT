@@ -39,6 +39,7 @@ struct LiveParams {
     lens: vec4<f32>,   // lens flare (post.rs `lens_flare_at`): intensity (0 = off), threshold, ghost dispersal, halo radius
     lens2: vec4<f32>,  // lens flare chroma shift, lens dirt intensity (0 = off), lens dirt UV scale, -
     lens3: vec4<f32>,  // lens dirt linear RGB tint, -
+    film: vec4<u32>, // output origin xy, full output extent zw
 };
 // (`Pixel`, a sample of the trace: records.wgsl, a part of this module. normal.w: `medium_tr`, `medium_share`.)
 
@@ -150,12 +151,14 @@ fn spec_store(slot: u32, i: u32, c: vec4<f32>) {
     spec_pp[slot * L.size.x * L.size.y + i] = vec2<u32>(pack2x16float(v.rg), pack2x16float(v.ba));
 }
 
+// 块内坐标只用于寻址。射线和反投影共享整幅相机；换块时宿主已重置历史。
+fn film_plane(c: Cam, local: vec2<f32>) -> vec3<f32> {
+    let ndc = ((local + vec2<f32>(L.film.xy)) / vec2<f32>(L.film.zw) * 2.0 - 1.0) * vec2<f32>(1.0, -1.0);
+    return c.fwd.xyz + c.right.xyz * (ndc.x * c.pos.w * c.fwd.w) + c.up.xyz * (ndc.y * c.pos.w);
+}
+
 fn ray_dir(c: Cam, x: f32, y: f32) -> vec3<f32> {
-    let w = f32(L.size.x);
-    let h = f32(L.size.y);
-    let nx = x / w * 2.0 - 1.0;
-    let ny = 1.0 - y / h * 2.0;
-    return normalize(c.fwd.xyz + c.right.xyz * (nx * c.pos.w * c.fwd.w) + c.up.xyz * (ny * c.pos.w));
+    return normalize(film_plane(c, vec2<f32>(x, y)));
 }
 
 fn non_finite(v: vec3<f32>) -> bool {
@@ -473,7 +476,8 @@ fn prev_pixel(p: vec3<f32>) -> vec3<f32> {
     if (z <= 1e-4) { return vec3<f32>(-1.0, -1.0, 0.0); }
     let px = dot(d, L.prev.right.xyz) / (z * L.prev.pos.w * L.prev.fwd.w);
     let py = dot(d, L.prev.up.xyz) / (z * L.prev.pos.w);
-    return vec3<f32>((px * 0.5 + 0.5) * f32(L.size.x) - 0.5, (0.5 - py * 0.5) * f32(L.size.y) - 0.5, z);
+    let uv = vec2<f32>(px * 0.5 + 0.5, 0.5 - py * 0.5);
+    return vec3<f32>(uv * vec2<f32>(L.film.zw) - vec2<f32>(L.film.xy) - 0.5, z);
 }
 
 // The same in this frame.
@@ -483,7 +487,8 @@ fn cur_pixel(p: vec3<f32>) -> vec3<f32> {
     if (z <= 1e-4) { return vec3<f32>(-1.0, -1.0, 0.0); }
     let px = dot(d, L.cur.right.xyz) / (z * L.cur.pos.w * L.cur.fwd.w);
     let py = dot(d, L.cur.up.xyz) / (z * L.cur.pos.w);
-    return vec3<f32>((px * 0.5 + 0.5) * f32(L.size.x) - 0.5, (0.5 - py * 0.5) * f32(L.size.y) - 0.5, z);
+    let uv = vec2<f32>(px * 0.5 + 0.5, 0.5 - py * 0.5);
+    return vec3<f32>(uv * vec2<f32>(L.film.zw) - vec2<f32>(L.film.xy) - 0.5, z);
 }
 
 fn camera_moves() -> bool {
@@ -496,4 +501,3 @@ fn view_point(c: Cam, e: vec2<f32>, z: f32) -> vec3<f32> {
     let dir = ray_dir(c, e.x, e.y);
     return c.pos.xyz + dir * select(1.0e6, z / max(dot(dir, c.fwd.xyz), 1e-6), z > 0.0);
 }
-

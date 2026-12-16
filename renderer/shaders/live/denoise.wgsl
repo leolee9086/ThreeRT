@@ -820,7 +820,8 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (known && gid.x + 1u < iw && gid.y + 1u < ih) {
                     let tr_r = sample_px[q + 1u].color.w;
                     let tu_u = sample_px[q + iw].color.w;
-                    let step_w = max(t * 2.0 * L.cur.pos.w / max(f32(ih), 1.0), 1e-4);
+                    let full_ih = f32(ih) * (f32(L.film.w) / f32(L.size.y));
+                    let step_w = max(t * 2.0 * L.cur.pos.w / max(full_ih, 1.0), 1e-4);
                     var dn = 0.0;
                     if (tr_r > 0.0 && abs(tr_r - t) < 0.05 * t) { dn = max(dn, length(normalize(sample_px[q + 1u].normal.xyz + vec3<f32>(1e-6)) - n)); }
                     if (tu_u > 0.0 && abs(tu_u - t) < 0.05 * t) { dn = max(dn, length(normalize(sample_px[q + iw].normal.xyz + vec3<f32>(1e-6)) - n)); }
@@ -1075,4 +1076,3 @@ fn spec_filter_traced(gid: vec3<u32>, step: i32, from_a: bool) {
 @compute @workgroup_size(8, 8, 1) fn sfilt0(@builtin(global_invocation_id) gid: vec3<u32>) { spec_filter_traced(gid, 1, true); }
 @compute @workgroup_size(8, 8, 1) fn sfilt1(@builtin(global_invocation_id) gid: vec3<u32>) { spec_filter_traced(gid, 2, false); }
 @compute @workgroup_size(8, 8, 1) fn sfilt2(@builtin(global_invocation_id) gid: vec3<u32>) { spec_filter_traced(gid, 4, true); }
-

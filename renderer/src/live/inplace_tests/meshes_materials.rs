@@ -1,5 +1,34 @@
 use super::*;
 
+/// 画面右下角的同一块平墙：相机到墙的轴向距离为 5 m，与工作块中心无关。
+#[test]
+#[ignore = "requires native hardware ray queries"]
+fn fixed_view_tile_projection() {
+    let mut w = world();
+    w.set_transform(10, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::splat(20.)).unwrap();
+    let g = gpu::Gpu::new().unwrap().into_fixed_view().unwrap();
+    let mut live = LiveCore::new(g, &w, Path::new("."), &crate::default_presets_dir(), 128, 128).unwrap();
+    live.path_film = true;
+    for origin in [[384, 128], [320, 96]] {
+        live.begin_film_window(origin, [512, 256]).unwrap();
+        let half_index = 1 - live.frame % 2;
+        live.render(1, |_, _| {});
+        let gb = live.targets.buf("gbuffer");
+        let pixel = half_index * 128 * 128 + (192 - origin[1]) * 128 + (432 - origin[0]);
+        let d = &live.g.device;
+        let to = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 8, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut e = d.create_command_encoder(&Default::default());
+        e.copy_buffer_to_buffer(&gb.buffer, gb.offset + u64::from(pixel) * 8, &to, 0, 8);
+        live.g.queue.submit([e.finish()]);
+        to.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bytes = to.slice(..).get_mapped_range().unwrap();
+        let z = half::f16::from_le_bytes([bytes[4], bytes[5]]).to_f32();
+        eprintln!("tile={origin:?} depth={z}");
+        assert!((z - 5.).abs() < 0.02, "tile={origin:?} depth={z}");
+    }
+}
+
 // 较粗的金属板反射相机背后的墙；直接读延迟队列，不能只从材质猜测分支覆盖。
 #[test]
 #[ignore = "requires native hardware ray queries"]

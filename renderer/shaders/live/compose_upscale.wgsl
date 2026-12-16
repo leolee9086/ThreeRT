@@ -95,9 +95,7 @@ fn lit_tap(qx: i32, qy: i32, ws: f32, pg: vec3<f32>, ng: vec3<f32>, tg: f32, gui
         let ndot = dot(ng, s_n);
         if (ndot <= 0.40) { return Lit(vec3<f32>(0.0), vec3<f32>(0.0), 0.0); }
         let sp = sample_pos(qx, qy);
-        let nx = sp.x / f32(L.size.x) * 2.0 - 1.0;
-        let ny = 1.0 - sp.y / f32(L.size.y) * 2.0;
-        let unnorm = L.cur.fwd.xyz + L.cur.right.xyz * (nx * L.cur.pos.w * L.cur.fwd.w) + L.cur.up.xyz * (ny * L.cur.pos.w);
+        let unnorm = film_plane(L.cur, sp);
         let ps = L.cur.pos.xyz + unnorm * s_depth;
         let pd = abs(dot(ng, ps - pg)) / (G_PLANE * tg);
         if (pd > 4.2) { return Lit(vec3<f32>(0.0), vec3<f32>(0.0), 0.0); }
@@ -1073,4 +1071,3 @@ fn gupscale(@builtin(global_invocation_id) gid: vec3<u32>) {
     let img = vec4<f32>(lin, dof_coc(sample_vel[bq].z));
     if (L.misc2.z > 0.0 || L.dof.x > 0.0) { sb[i] = img; } else { fa[i] = img; }
 }
-

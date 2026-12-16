@@ -882,9 +882,17 @@ impl LiveCore {
         } else {
             self.blur.0 * fg_shutter_scale
         };
+        let mut film = self.sc.base.film_window;
+        let aspect = if film[3] == 0 {
+            film = [0, 0, w, h];
+            self.aspect
+        } else {
+            film[2] as f32 / film[3] as f32
+        };
         let lp = LiveParams {
-            cur: cam.uniform(self.aspect),
-            prev: self.prev_cam.uniform(self.aspect),
+            film,
+            cur: cam.uniform(aspect),
+            prev: self.prev_cam.uniform(aspect),
             size: [w, h, self.frame, (self.reset || cut || reconstruction.history_free()) as u32],
             misc: [self.view.exposure, cap, self.vignette, b.on as u32 as f32],
             misc2: [1.0, SAMPLE_CEILING, shutter, spp.max(1) as f32],
