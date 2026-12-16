@@ -1289,14 +1289,16 @@ fn sun_visibility(shadows: bool, o: vec3<f32>, l: vec3<f32>, rd: u32) -> vec3<f3
         let ct = -dot(a.ng,inside);
         if (ct <= 0.0) { return straight; }
         let p = o + l*h.t;
-        let entry = offset_origin(p,-a.ng);
+        // 防自交沿光线推进，保留法向分离距离。沿法线平移会使斜射阴影
+        // 额外移动 epsilon*tan(theta)，且误差随世界坐标放大。
+        let entry = offset_origin(p,inside/ct);
         let q = trace(entry,inside,INF,TRACE_CLOSEST);
         if (q.tri == 0xffffffffu || is_proc(q)) { return straight; }
         let b = optical_candidate(q,inside);
         if (b.front || b.optical_object != a.optical_object || b.optical_id != a.optical_id || length(a.ng-b.ng)>1e-5) { return straight; }
         // 从出射平面反算全程，避免把防自交偏移算成玻璃厚度损失。
         let distance_m = q.t - dot(entry-p,b.ng)/ct;
-        let exit_o = offset_origin(p+inside*distance_m,-b.ng);
+        let exit_o = offset_origin(p+inside*distance_m,l/ci);
         let rs = (ci-n*ct)/(ci+n*ct);
         let rp = (n*ci-ct)/(n*ci+ct);
         let t = 1.0-0.5*(rs*rs+rp*rp);
