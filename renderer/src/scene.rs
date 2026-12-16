@@ -2400,20 +2400,27 @@ pub fn gltf_material(gm: Option<gltf::Material>, images: &[gltf::image::Data], k
     }
     // 光学边界必须显式声明。现阶段只接无涂层、无纹理的纯介质界面，不猜测原有资产。
     if let Some(value) = gm.extension_value("RAYWEFT_interior") {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Optical { absorption: [f32; 3], scattering: [f32; 3], g: f32, priority: u16 }
-        let v: Optical = serde_json::from_value(value.clone()).context("RAYWEFT_interior")?;
-        anyhow::ensure!(v.g.abs() < 1.0 && (0..3).all(|i| v.absorption[i] >= 0.0 && v.scattering[i] >= 0.0 && (v.absorption[i]+v.scattering[i]).is_finite()), "介质系数必须非负有限，|g| < 1");
-        anyhow::ensure!(out.layer[0] == 1.0 && out.layer[2] == 0.0 && out.params[0] == 0.0 && out.params[1] == 0.0
-            && out.tex1[2] & (MAT_THIN_WALLED | MAT_UNLIT | 32) == 0 && out.tex0 == [-1;4] && out.uv[2] == 0.0
-            && out.base_color == [1.0;4] && out.emissive == [0.0;4] && out.uv2[3] == 0.0,
-            "RAYWEFT_interior 需要正厚度、无色光滑纯透射边界，颜色用每米吸收系数定义");
-        out.tex1[2] |= MAT_INTERIOR;
-        out.mp[5] = [v.absorption[0],v.absorption[1],v.absorption[2],f32::from(v.priority)];
-        out.mp[6] = [v.scattering[0],v.scattering[1],v.scattering[2],v.g];
+        let medium: desc::Interior = serde_json::from_value(value.clone()).context("RAYWEFT_interior")?;
+        encode_interior(&mut out, medium)?;
     }
     Ok(out)
+}
+
+// 先验证全部条件再写入。几何闭合性由网格入口另验，材质不能证明厚度。
+fn encode_interior(out: &mut GpuMaterial, v: desc::Interior) -> Result<()> {
+    anyhow::ensure!(v.g.abs() < 1.0 && v.absorption.into_iter().zip(v.scattering)
+        .all(|(a, s)| a >= 0.0 && s >= 0.0 && (a + s).is_finite()),
+        "介质系数必须非负有限，|g| < 1");
+    anyhow::ensure!(out.tex1[3] == 0, "显式介质与材质函数不可共享参数槽");
+    anyhow::ensure!(out.layer[0] == 1.0 && out.layer[2] == 0.0 && out.params[0] == 0.0 && out.params[1] == 0.0
+        && out.tex1[2] & (MAT_THIN_WALLED | MAT_UNLIT | 32) == 0 && out.tex0 == [-1; 4]
+        && out.tex1[..2] == [-1; 2] && out.uv[2] == 0.0 && out.uv[3] == 0.0
+        && out.base_color == [1.0; 4] && out.emissive == [0.0; 4] && out.uv2[3] == 0.0,
+        "RAYWEFT_interior 需要正厚度、无纹理、无色光滑纯透射边界，颜色用每米吸收系数定义");
+    out.tex1[2] |= MAT_INTERIOR;
+    out.mp[5] = [v.absorption[0], v.absorption[1], v.absorption[2], f32::from(v.priority)];
+    out.mp[6] = [v.scattering[0], v.scattering[1], v.scattering[2], v.g];
+    Ok(())
 }
 
 fn to_rgba(img: &gltf::image::Data) -> Result<image::RgbaImage> {
@@ -2776,6 +2783,60 @@ pub fn tri_attr(n: [Vec3; 3], uv: [Vec2; 3], tangent: Option<CornerTangents>, ma
         t1: t(1),
         t2: t(2),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn interior_gltf_requires_explicit_solid_boundary() {
+    let load = |thickness: f32, declared: bool| {
+        let mut ext = serde_json::json!({
+            "KHR_materials_transmission": {"transmissionFactor": 1.0},
+            "KHR_materials_volume": {"thicknessFactor": thickness}
+        });
+        if declared {
+            ext["RAYWEFT_interior"] = serde_json::json!({
+                "absorption": [1, 2, 3], "scattering": [4, 5, 6], "g": 0.5, "priority": 7
+            });
+        }
+        let data = serde_json::json!({"asset": {"version": "2.0"}, "materials": [{
+            "pbrMetallicRoughness": {"metallicFactor": 0, "roughnessFactor": 0}, "extensions": ext
+        }]});
+        let doc = gltf::Gltf::from_slice(&serde_json::to_vec(&data).unwrap()).unwrap();
+        let material = doc.materials().next().unwrap();
+        gltf_material(Some(material), &[], "slab", &mut |_, _, _| unreachable!(), &HashMap::new())
+    };
+    let solid = load(0.1, true).unwrap();
+    assert_ne!(solid.tex1[2] & MAT_INTERIOR, 0);
+    assert_eq!(solid.mp[5], [1.0, 2.0, 3.0, 7.0]);
+    assert_eq!(solid.mp[6], [4.0, 5.0, 6.0, 0.5]);
+    assert!(load(0.0, true).is_err());
+    assert_eq!(load(0.1, false).unwrap().tex1[2] & MAT_INTERIOR, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn interior_encoding_preserves_units_and_rejects_conflicts() {
+    let mut m = GpuMaterial { base_color: [1.0; 4], tex0: [-1; 4], tex1: [-1, -1, MAT_DOUBLE_SIDED, 0],
+        layer: [1.0, 1.5, 0.0, 0.0], ..Default::default() };
+    let v = desc::Interior { absorption: [0.0, 0.2, 3.0], scattering: [4.0, 0.0, 6.0], g: -0.4, priority: u16::MAX };
+    encode_interior(&mut m, v).unwrap();
+    assert_eq!(m.tex1[2], MAT_DOUBLE_SIDED | MAT_INTERIOR);
+    assert_eq!(m.mp[5], [0.0, 0.2, 3.0, 65535.0]);
+    assert_eq!(m.mp[6], [4.0, 0.0, 6.0, -0.4]);
+    for bad in [desc::Interior { g: 1.0, ..v }, desc::Interior { g: f32::NAN, ..v },
+        desc::Interior { absorption: [-0.1; 3], ..v },
+        desc::Interior { absorption: [f32::MAX; 3], scattering: [f32::MAX; 3], ..v }] {
+        assert!(encode_interior(&mut m, bad).is_err());
+        assert_eq!(m.mp[6][3], v.g);
+    }
+    for slot in [0, 1, 3] {
+        let old = m.tex1[slot];
+        m.tex1[slot] = 1;
+        assert!(encode_interior(&mut m, v).is_err());
+        m.tex1[slot] = old;
+    }
+    m.tex1[2] |= MAT_THIN_WALLED;
+    assert!(encode_interior(&mut m, v).is_err());
 }
 
 #[cfg(test)]

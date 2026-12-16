@@ -264,6 +264,16 @@ pub struct SkyClouds {
     pub fade: Option<f32>,
 }
 
+/// 显式闭合边界内的均匀介质。吸收与散射均为 RGB 每米系数，距离由实际几何给出。
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Interior {
+    pub absorption: [f32; 3],
+    pub scattering: [f32; 3],
+    pub g: f32,
+    pub priority: u16,
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Material {
