@@ -1166,6 +1166,18 @@ fn interior_entry_survives_coalesced_edits() {
 #[test]
 #[ignore = "requires native hardware ray queries"]
 fn fixed_view_interior_edit_recovery() {
+    // 两次独立设备从相同帧号启动，重放相同几何修复和提交节奏。
+    // 对照也提交清透材质，让历史失效次数相同；只改变中间两段的介质系数。
+    let control = interior_sequence(false);
+    let edited = interior_sequence(true);
+    for (frames, a, b) in [(64, &control.0, &edited.0), (256, &control.1, &edited.1)] {
+        let paired = apart(a, b);
+        eprintln!("fixed_edit paired frames={frames} delta={paired}");
+        assert!(paired < 0.5, "{frames} frames: paired delta {paired}");
+    }
+}
+
+fn interior_sequence(edit: bool) -> (Vec<u8>, Vec<u8>) {
     let g = gpu::Gpu::new().unwrap().into_fixed_view().unwrap();
     let main = g.fixed_view().unwrap().main.clone();
     let passes = g.fixed_view().unwrap().passes.clone();
@@ -1193,14 +1205,18 @@ fn fixed_view_interior_edit_recovery() {
     w.set_geometry(77, slab).unwrap();
     live.commit(&mut w).unwrap();
     let mut last = initial.clone();
-    for medium in [crate::desc::Interior { absorption: [10., 1., 0.], ..clear },
-        crate::desc::Interior { scattering: [6.; 3], g: 0.5, ..clear }, clear] {
+    let sequence = if edit {
+        [crate::desc::Interior { absorption: [10., 1., 0.], ..clear },
+         crate::desc::Interior { scattering: [6.; 3], g: 0.5, ..clear }, clear]
+    } else { [clear; 3] };
+    let mut short = initial64.clone();
+    for medium in sequence {
         m.interior = Some(medium);
         w.set_material(66, m.clone());
         assert!(w.changes.interior_entries.is_empty());
         let rebuilt = live.commit(&mut w).unwrap();
         assert!(!rebuilt);
-        let short = picture(&mut live, 64);
+        short = picture(&mut live, 64);
         eprintln!("fixed_edit 64 baseline={}", apart(&initial64, &short));
         let img = picture(&mut live, 192);
         let delta = apart(&last, &img);
@@ -1208,10 +1224,11 @@ fn fixed_view_interior_edit_recovery() {
         eprintln!("fixed_edit {medium:?} rebuilt={rebuilt} delta={delta} initial_delta={baseline}");
         assert_eq!(main, live.g.fixed_view().unwrap().main);
         assert_eq!(passes, live.g.fixed_view().unwrap().passes);
-        assert!(delta > 0.5);
-        if medium == clear { assert!(baseline < 0.5); }
+        if edit { assert!(delta > 0.5); }
+        if edit && medium == clear { assert!(baseline < 0.5); }
         last = img;
     }
+    (short, last)
 }
 
 // 将同一受光场景用于固定设备验收。不能跳过设备初始化错误或用缓存命中代替句柄身份。
