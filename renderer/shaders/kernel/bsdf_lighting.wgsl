@@ -1276,35 +1276,45 @@ fn hg_phase(g: f32, c: f32) -> f32 {
 // 平行双界面的主透射束：外侧均为空气，出射方向与入射方向相同，
 // 但出射点必须由折射后的真实几何交点决定。仅补普通直连被挡的方向灯。
 fn sun_visibility(shadows: bool, o: vec3<f32>, l: vec3<f32>, rd: u32) -> vec3<f32> {
-    let straight = light_vis(shadows, o, l, INF, rd);
-    @if(hwrt && solid_interior) if (shadows && all(straight == vec3<f32>(0.0)) && !has(F_MEDIA) && !has(F_HMEDIA)) {
-        let h = trace(o,l,INF,TRACE_CLOSEST);
-        if (h.tri == 0xffffffffu || is_proc(h)) { return straight; }
-        let a = optical_candidate(h,l);
-        if (!a.front || a.optical_id == 0u) { return straight; }
-        let m = material_at(a.optical_id-1u);
-        let n = m.layer.y;
-        let inside = refract(l,a.ng,1.0/n);
-        let ci = -dot(a.ng,l);
-        let ct = -dot(a.ng,inside);
-        if (ct <= 0.0) { return straight; }
-        let p = o + l*h.t;
-        // 防自交沿光线推进，保留法向分离距离。沿法线平移会使斜射阴影
-        // 额外移动 epsilon*tan(theta)，且误差随世界坐标放大。
-        let entry = offset_origin(p,inside/ct);
-        let q = trace(entry,inside,INF,TRACE_CLOSEST);
-        if (q.tri == 0xffffffffu || is_proc(q)) { return straight; }
-        let b = optical_candidate(q,inside);
-        if (b.front || b.optical_object != a.optical_object || b.optical_id != a.optical_id || length(a.ng-b.ng)>1e-5) { return straight; }
-        // 从出射平面反算全程，避免把防自交偏移算成玻璃厚度损失。
-        let distance_m = q.t - dot(entry-p,b.ng)/ct;
-        let exit_o = offset_origin(p+inside*distance_m,l/ci);
-        let rs = (ci-n*ct)/(ci+n*ct);
-        let rp = (n*ci-ct)/(n*ci+ct);
-        let t = 1.0-0.5*(rs*rs+rp*rp);
-        return shadow_surfaces(exit_o,l,INF,false)*exp(-distance_m*(m.mp[5].xyz+m.mp[6].xyz))*(t*t);
+    var origin = o;
+    var weight = vec3<f32>(1.0);
+    // 每片出射后复用同一处可见性查询，避免为出射段展开第二份阴影遍历。
+    loop {
+        let straight = light_vis(shadows, origin, l, INF, rd);
+        if (any(straight > vec3<f32>(0.0))) { return weight * straight; }
+        @if(hwrt && solid_interior) if (shadows && !has(F_MEDIA) && !has(F_HMEDIA)) {
+            let h = trace(origin,l,INF,TRACE_CLOSEST);
+            if (h.tri == 0xffffffffu || is_proc(h)) { return straight; }
+            let a = optical_candidate(h,l);
+            if (!a.front || a.optical_id == 0u) { return straight; }
+            let m = material_at(a.optical_id-1u);
+            let n = m.layer.y;
+            let inside = refract(l,a.ng,1.0/n);
+            let ci = -dot(a.ng,l);
+            let ct = -dot(a.ng,inside);
+            if (ci <= 0.0 || ct <= 0.0) { return straight; }
+            let p = origin + l*h.t;
+            // 防自交沿光线推进，保留法向分离距离。沿法线平移会使斜射阴影
+            // 额外移动 epsilon*tan(theta)，且误差随世界坐标放大。
+            let entry = offset_origin(p,inside/ct);
+            let q = trace(entry,inside,INF,TRACE_CLOSEST);
+            if (q.tri == 0xffffffffu || is_proc(q)) { return straight; }
+            let b = optical_candidate(q,inside);
+            if (b.front || b.optical_object != a.optical_object || b.optical_id != a.optical_id || length(a.ng-b.ng)>1e-5) { return straight; }
+            // 从出射平面反算全程，避免把防自交偏移算成玻璃厚度损失。
+            let distance_m = q.t - dot(entry-p,b.ng)/ct;
+            let exit_o = offset_origin(p+inside*distance_m,l/ci);
+            let rs = (ci-n*ct)/(ci+n*ct);
+            let rp = (n*ci-ct)/(n*ci+ct);
+            let t = 1.0-0.5*(rs*rs+rp*rp);
+            // 分离的平行板可逐片串接；严格前进防止浮点停滞。
+            if (dot(exit_o-origin,l) <= 0.0) { return straight; }
+            weight *= exp(-distance_m*(m.mp[5].xyz+m.mp[6].xyz))*(t*t);
+            origin = exit_o;
+            continue;
+        }
+        return straight;
     }
-    return straight;
 }
 
 // Directional lights alone, as `direct_light` takes them (one shadow ray a light): used by `guides` (avoids compiling
