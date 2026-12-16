@@ -1199,6 +1199,22 @@ fn fixed_view_glass_edits_reuse_pipelines() {
     }
     w.set_environment(original);
     check(&mut w, "hdr_off", true);
+
+    // 走完整换场入口而不是增量提交；不手动清历史，验证 open 自身的恢复行为。
+    for (next, restored) in [(world(), false), (screen_world(), true)] {
+        live.open(&next, Path::new(".")).unwrap();
+        let img = picture(&mut live, 64);
+        let set = live.g.fixed_view().unwrap();
+        assert_eq!(main, set.main);
+        assert_eq!(passes, set.passes);
+        assert!(std::sync::Arc::ptr_eq(&post, &live.passes));
+        let delta = apart(&last, &img);
+        let baseline = apart(&initial, &img);
+        eprintln!("fixed_edit open restored={restored} delta={delta} initial_delta={baseline}");
+        assert!(delta > 0.5);
+        if restored { assert!(baseline < 0.5); }
+        last = img;
+    }
 }
 
 #[test]
