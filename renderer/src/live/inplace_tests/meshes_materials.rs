@@ -1125,6 +1125,45 @@ fn screen_world() -> World {
 }
 
 #[test]
+fn interior_rebinding_checks_instanced_geometry() {
+    let mut w = screen_world();
+    let mut m = screen_material(true);
+    m.color = [1.; 3];
+    m.interior = Some(crate::desc::Interior { absorption: [0.; 3], scattering: [0.; 3], g: 0., priority: 1 });
+    w.set_material(78, m);
+    let instance = |material| Kind::Instanced { geometry: 2, procedural: false, materials: vec![material], capacity: 1 };
+    w.set_object(79, "batch".into(), None, instance(66), true, false).unwrap();
+    w.take_changes();
+    w.set_object(79, "batch".into(), None, instance(78), true, false).unwrap();
+    assert!(!w.changes.structural);
+    let err = crate::scene::validate_interiors(&w, true).unwrap_err();
+    assert!(format!("{err:#}").contains("介质对象 79"));
+}
+
+#[test]
+fn interior_entry_survives_coalesced_edits() {
+    let mut w = screen_world();
+    w.take_changes();
+    let mut m = screen_material(true);
+    m.color = [1.; 3];
+    let clear = crate::desc::Interior { absorption: [0.; 3], scattering: [0.; 3], g: 0., priority: 2 };
+    for g in [0., 0.3] {
+        m.interior = Some(crate::desc::Interior { g, ..clear });
+        w.set_material(66, m.clone());
+    }
+    // 同一批中首次声明后再次修改，开放屏幕仍须拒绝，不能当成已有闭合证明。
+    let err = crate::scene::validate_interiors(&w, true).unwrap_err();
+    assert!(format!("{err:#}").contains("介质对象 45"));
+    w.set_geometry(2, super::pipeline_radiance::box_geom(0.9, 0.9, 0.2)).unwrap();
+    crate::scene::validate_interiors(&w, true).unwrap();
+    w.take_changes();
+    m.interior = Some(crate::desc::Interior { g: 1., ..clear });
+    w.set_material(66, m);
+    assert!(w.changes.interior_entries.is_empty());
+    assert!(crate::scene::validate_interiors(&w, true).is_err());
+}
+
+#[test]
 #[ignore = "requires native hardware ray queries"]
 fn fixed_view_interior_edit_recovery() {
     let g = gpu::Gpu::new().unwrap().into_fixed_view().unwrap();
@@ -1143,7 +1182,8 @@ fn fixed_view_interior_edit_recovery() {
     eprintln!("fixed_edit_begin");
     let mut live = LiveCore::new(g, &w, Path::new("."), &crate::default_presets_dir(), 96, 54).unwrap();
     w.take_changes();
-    let initial = picture(&mut live, 256);
+    let initial64 = picture(&mut live, 64);
+    let initial = picture(&mut live, 192);
     let mut broken = slab.clone();
     broken.indices.truncate(33);
     w.set_geometry(77, broken).unwrap();
@@ -1157,8 +1197,12 @@ fn fixed_view_interior_edit_recovery() {
         crate::desc::Interior { scattering: [6.; 3], g: 0.5, ..clear }, clear] {
         m.interior = Some(medium);
         w.set_material(66, m.clone());
+        assert!(w.changes.interior_entries.is_empty());
         let rebuilt = live.commit(&mut w).unwrap();
-        let img = picture(&mut live, 256);
+        assert!(!rebuilt);
+        let short = picture(&mut live, 64);
+        eprintln!("fixed_edit 64 baseline={}", apart(&initial64, &short));
+        let img = picture(&mut live, 192);
         let delta = apart(&last, &img);
         let baseline = apart(&initial, &img);
         eprintln!("fixed_edit {medium:?} rebuilt={rebuilt} delta={delta} initial_delta={baseline}");

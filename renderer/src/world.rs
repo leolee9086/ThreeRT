@@ -303,6 +303,10 @@ pub struct Changes {
     /// and lights without a card (their table entry goes black). A rebuild where the build left the object out.
     pub shown: HashSet<u32>,
     pub materials: HashSet<u32>,
+    /// 本批次新成为显式介质的材质。连续改系数不能抹掉尚未验证的边界。
+    pub(crate) interior_entries: HashSet<u32>,
+    /// 与仅更新实例矩阵区分；重新绑定已有材质也可能首次引入介质边界。
+    pub(crate) rebound_instances: HashSet<u32>,
     /// Textures that were replaced by another (`World::set_texture`): the materials that name one are made again.
     pub textures: HashSet<u32>,
     /// A material function came or changed (`World::set_shader`): the kernel's code.
@@ -599,6 +603,9 @@ impl World {
     }
 
     pub fn set_material(&mut self, id: u32, m: desc::Material) {
+        if m.interior.is_some() && self.materials.get(&id).is_none_or(|old| old.interior.is_none()) {
+            self.changes.interior_entries.insert(id);
+        }
         match self.materials.get(&id) {
             // Its parameters, its textures (a texture the scene has not is placed in the pages then) and its function,
             // in place. `transparent` moves particles between the scene and the translucency pass, `vertexColors`
@@ -702,6 +709,7 @@ impl World {
         if fresh {
             self.changes.added.insert(id);
         } else if rematerialed {
+            self.changes.rebound_instances.insert(id);
             self.changes.instanced.insert(id);
         } else if relit {
             self.changes.lights.insert(id);

@@ -2690,14 +2690,24 @@ pub fn section_rows(sections: &[Section], mats: &[u32], materials: &[GpuMaterial
 /// 在消费变更、修改设备或上传数据之前检查候选世界。错误时保留整批编辑供修正。
 pub(crate) fn validate_interiors(w: &World, editing: bool) -> Result<()> {
     let c = &w.changes;
-    if editing && !(c.structural || c.edits() || !c.materials.is_empty() || !c.new_materials.is_empty()) { return Ok(()); }
+    if editing && !c.structural && !c.edits() && c.rebound_instances.is_empty() && c.materials.is_empty() && c.new_materials.is_empty() { return Ok(()); }
     let optical = |id: &u32| w.materials.get(id).is_some_and(|m| m.interior.is_some());
-    if !w.materials.values().any(|m| m.interior.is_some()) { return Ok(()); }
-    for (&id, m) in &w.materials {
-        if m.interior.is_none() { continue; }
-        // 显式介质不允许纹理；验证不读取资源，也不分配贴图槽。
-        build_material(id, m, &w.textures, &HashMap::new(), &mut |_, _| anyhow::bail!("介质材质 {id} 不接受贴图"))?;
+    let validate = |id, m: &desc::Material| -> Result<()> {
+        if m.interior.is_some() {
+            build_material(id, m, &w.textures, &HashMap::new(), &mut |_, _| anyhow::bail!("介质材质 {id} 不接受贴图"))?;
+        }
+        Ok(())
+    };
+    if editing && !c.structural {
+        for id in c.materials.iter().chain(&c.new_materials) {
+            if let Some(m) = w.materials.get(id) { validate(*id, m)?; }
+        }
+        // 无新边界、几何和绑定变化时，原闭合证明仍有效。只校验新系数，不扫实例。
+        if c.added.is_empty() && c.geometries.is_empty() && c.interior_entries.is_empty() && c.rebound_instances.is_empty() { return Ok(()); }
+    } else {
+        for (&id, m) in &w.materials { validate(id, m)?; }
     }
+    if !w.materials.values().any(|m| m.interior.is_some()) { return Ok(()); }
     for (&id, object) in &w.objects {
         let (geometry, slots): (u32, &[u32]) = match &object.kind {
             Kind::Mesh { geometry, material, materials, .. } => {
@@ -2718,8 +2728,8 @@ pub(crate) fn validate_interiors(w: &World, editing: bool) -> Result<()> {
         };
         // 初次建场在实际三角池中检查。编辑只重验受影响的几何和材质绑定。
         if !editing || !slots.iter().any(optical) { continue; }
-        if !c.structural && !c.added.contains(&id) && !c.geometries.contains(&geometry)
-            && !slots.iter().any(|s| c.materials.contains(s) || c.new_materials.contains(s)) { continue; }
+        if !c.structural && !c.added.contains(&id) && !c.rebound_instances.contains(&id) && !c.geometries.contains(&geometry)
+            && !slots.iter().any(|s| c.interior_entries.contains(s)) { continue; }
         let g = w.geometries.get(&geometry).ok_or_else(|| anyhow!("介质对象 {id} 缺少几何 {geometry}"))?;
         let d = section_mesh(g, slots.len() > 1, 0, 0, false);
         check_section_interiors(&d.mesh, &d.sections, &d.tris, |_, s| {
