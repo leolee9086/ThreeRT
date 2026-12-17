@@ -234,6 +234,42 @@ fn chart_dither(q: u32) -> vec3<f32> {
     return vec3<f32>(f32((k * 3u) >> 8u), f32((k * 5u + 0x9e3779b9u) >> 8u), f32((k * 7u + 0x3c6ef372u) >> 8u)) / 16777216.0;
 }
 
+// The rank test follows the idea in RELAX AntiFirefly. Our history contains irradiance
+// without albedo, so compare reprojected depth and normals. Keep the centre chromaticity
+// and require temporal evidence of an outlier before compressing the bright tail.
+// Only read the completed half of the history, including in the fused temporal pass.
+fn supported_irradiance(centre: vec2<i32>, z: f32, n: vec3<f32>, colour: vec3<f32>, variance: f32) -> vec3<f32> {
+    let y = lum(colour);
+    if (variance <= 0.0625 * y * y) { return colour; }
+    let size = vec2<i32>(L.isz.zw);
+    var support = 0.0;
+    var taps = 0u;
+    var aligned = 0u;
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let p = centre + vec2<i32>(i, j);
+            if ((i == 0 && j == 0) || any(p < vec2<i32>(0)) || any(p >= size)) { continue; }
+            if (!same_surface_n(p.x, p.y, z, n, z, 0.5)) { continue; }
+            let h = diffuse_hist[last_half(u32(p.y * size.x + p.x))];
+            if (h.w < 4.0) { continue; }
+            if (same_surface_n(p.x, p.y, z, n, z, 0.95)) { aligned++; }
+            support = max(support, lum(h.rgb));
+            taps++;
+        }
+    }
+    // Six well-aligned neighbours give the spatial wavelet enough support (its normal
+    // weight is cos^32). On these areas prefer sharing energy to rank attenuation.
+    // Below three compatible neighbours no robust upper rank is available.
+    if (aligned >= 6u || taps < 3u || y <= support) { return colour; }
+    // Smoothly approach the neighbouring upper rank for an estimate dominated by a
+    // single sample. Repeated consistent observations recover the original colour.
+    let error = sqrt(variance);
+    let outlier_weight = smoothstep(0.25, 0.65, error / y);
+    let excess = y - support;
+    let removed = min(error, excess) * outlier_weight;
+    return colour * (1.0 - removed / y);
+}
+
 // Diffuse temporal accumulation on the traced grid: the sample's irradiance (diffuse lighting / albedo) blended into
 // the previous traced grid's history at its reprojected position (motion vectors for moving objects), with its
 // moments (variance for the denoiser, firefly and change tests). Writes the denoiser input (fb, traced grid).
@@ -263,6 +299,7 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     // (For the response below: how far the pixel's centre moved over the previous traced grid this frame, in its
     // pixels; the history tap that counts most, -1: none; and the previous grid's pixel the history was read around.)
     var speed = 0.0;
+    var prev_z = 0.0;
     var near_tap = -1;
     var around = vec2<i32>(0);
     let ps = vec2<i32>(L.isz.zw);
@@ -270,6 +307,7 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         let mv = motion_in[q];
         let pp = prev_pixel(p + select(vec3<f32>(0.0), mv.xyz, mv.w > 0.5 && t > 0.0));
         if (pp.z > 0.0) {
+            prev_z = pp.z;
             // Where the jittered sample itself was: resampled bilinearly at a random sub-pixel offset every frame, a
             // blur that denoises a young history but grows with it (light bled from lit surfaces into the shadow next
             // to them, and the steep glow of a small lamp on a wall flattened: Bistro's lantern-lit facade 31 m away
@@ -443,7 +481,12 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dither = (vec4<f32>(chart_dither(q), fract(chart_dither(q).x * 7.0 + 0.37)) - 0.5) / 127.0;
     diffuse_fast[this_half(q)] = vec2<u32>(pack4x8snorm(vec4<f32>((level_now - 0.5) * (255.0 / 127.0), 2.0 * drift_now) + dither), pack4x8snorm(e_now));
     // Denoiser input; w = variance of the accumulated mean luminance (its noise estimate).
-    fb[q] = vec4<f32>(max(d, vec3<f32>(0.0)), max(mom.y - mom.x * mom.x, 0.0) / max(count, 1.0));
+    let variance = max(mom.y - mom.x * mom.x, 0.0) / max(count, 1.0);
+    var filtered = max(d, vec3<f32>(0.0));
+    if (near_tap >= 0 && t > 0.0 && count >= 4.0 && !anim) {
+        filtered = supported_irradiance(around, prev_z, n, filtered, variance);
+    }
+    fb[q] = vec4<f32>(filtered, variance);
 }
 
 // A traced sample's surface (`dtemporal` copies it to sb): normal, first-hit distance (0 = sky).
@@ -468,8 +511,8 @@ fn write_stage(stage: u32, i: u32, v: vec4<f32>) {
 }
 
 
-// `max_noise`: a stage runs where the accumulated mean is still noisier than that (relative); `max_count`: history
-// length above which wider stages (`stage >= 2`) skip immediately without touching `sb` or neighbour taps.
+// max_noise is relative to luminance. Beyond max_count only noisy intermediate
+// scales can still run. The widest pass remains limited to very short histories.
 fn atrous_w1d(ad: i32) -> f32 {
     if (ad == 0) { return 0.375; }
     if (ad == 1) { return 0.25; }
@@ -490,10 +533,13 @@ fn atrous_gated(gid: vec3<u32>, stage: u32, step: i32, max_noise: f32, max_count
         i = gid.y * w + gid.x;
         c = read_stage(stage, i);
         count = diffuse_hist[this_half(i)].w;
-        if (count < max_count) {
+        // Large history counts are not a convergence test for rare paths. Let the
+        // estimated noise of the preceding scale reopen intermediate wavelets.
+        li = lum(c.rgb);
+        let noisy = (stage == 2u || stage == 3u) && c.w > 0.0025 * max(1.0e-8, li * li);
+        if (count < max_count || noisy) {
             let strength = L.misc2.x / sqrt(max(count, 1.0));
             if (strength >= 0.02) {
-                li = lum(c.rgb);
                 if (count < 4.0 || sqrt(max(c.w, 0.0)) > max_noise * max(li, 1e-4)) {
                     need = sb[i].w >= 0.0;
                 }
@@ -542,22 +588,35 @@ fn atrous_gated(gid: vec3<u32>, stage: u32, step: i32, max_noise: f32, max_count
             if (qx < 0 || qx >= i32(w)) { continue; }
             let q = u32(qy) * w + u32(qx);
             let gq = traced_surface(q);
-            let iq = read_stage(stage, q).rgb;
+            let tap = read_stage(stage, q);
+            let iq = tap.rgb;
             var wt = atrous_w1d(abs(dx)) * wy * pow32_pos(max(dot(g.xyz, gq.xyz), 0.0));
             if ((g.w == 0.0) != (gq.w == 0.0)) { wt = 0.0; }
             wt *= exp(-abs(gq.w - g.w) * inv_z);
-            if (!skip_lum) { wt *= exp(-abs(lum(iq) - li) * inv_l); }
+            if (!skip_lum) {
+                // A noisy centre sees its quiet neighbours but not vice versa if the
+                // stop depends only on the centre. Account for uncertainty on both ends.
+                let edge = min(inv_l, inverseSqrt(max(16.0 * tap.w, 1.0e-12)));
+                wt *= exp(-abs(lum(iq) - li) * edge);
+            }
             sum += iq * wt;
             wsum += wt;
         }
     }
     var outv = select(irr, sum / wsum, wsum > 1e-6);
     if (non_finite(outv)) { outv = max(c.rgb, vec3<f32>(0.0)); }
-    write_stage(stage, i, vec4<f32>(outv, c.w * 0.5));
+    // Carry local uncertainty along with the estimate. Fade out the extra scales
+    // continuously so isolated high-variance pixels do not reveal a grid of hard cuts.
+    if (count >= max_count) {
+        let amount = smoothstep(0.05, 0.14, sqrt(max(c.w, 0.0)) / max(li, 1e-4));
+        outv = mix(irr, outv, amount);
+    }
+    let next_var = select(c.w, max(c.w, vmean), stage <= 1u);
+    write_stage(stage, i, vec4<f32>(outv, next_var * 0.5));
 }
 
-// Each stage halves the variance it passes on; wider stages need more remaining noise (and fresh history) to run, so
-// they work on disoccluded / relit history (the job Lumen's radiance cache does) and converged areas stop at a light 3x3.
+// Keep the short-history budgets. For a mature estimate, scales 2 and 3 fade back in
+// above 5% estimated relative noise; scale 4 stays off to preserve stable detail.
 @compute @workgroup_size(8, 8, 1) fn atrous0(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 0u, 1, 0.004, 1.0e9); }
 @compute @workgroup_size(8, 8, 1) fn atrous1(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 1u, 2, 0.008, 1.0e9); }
 @compute @workgroup_size(8, 8, 1) fn atrous2(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 2u, 4, 0.02, 32.0); }
