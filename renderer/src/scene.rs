@@ -1220,6 +1220,10 @@ pub fn texture_image(t: &world::Texture, assets: &Path) -> Result<(String, Arc<i
             let key = bytes_key("encoded", bytes);
             Ok((key.clone(), cached_image(&key, || Ok(image::load_from_memory(bytes).context("generated texture")?.into_rgba8()))?))
         }
+        world::TextureSource::Shared(img) => {
+            let key = bytes_key(&format!("pixels{}x{}", img.width(), img.height()), img.as_raw());
+            Ok((key, img.clone()))
+        }
         world::TextureSource::Pixels { width, height, rgba } => {
             let key = bytes_key(&format!("pixels{width}x{height}"), rgba);
             Ok((key.clone(), cached_image(&key, || image::RgbaImage::from_raw(*width, *height, rgba.to_vec()).context("generated texture: size does not match the pixels"))?))
@@ -1278,6 +1282,16 @@ pub fn texture_hdr(t: &world::Texture, assets: &Path) -> Result<(String, u32, u3
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    let pixels = |width: u32, height: u32, rgba: &[u8]| -> Result<_> {
+        let key = bytes_key(&format!("hdri_px{width}x{height}s{}", t.srgb as u8), rgba);
+        let count = u64::from(width) * u64::from(height);
+        anyhow::ensure!(count.checked_mul(4) == Some(rgba.len() as u64), "invalid hdri pixel count");
+        let texels: Vec<[f32; 4]> = rgba
+            .chunks_exact(4)
+            .map(|p| [srgb_to_linear(p[0], t.srgb), srgb_to_linear(p[1], t.srgb), srgb_to_linear(p[2], t.srgb), p[3] as f32 / 255.0])
+            .collect();
+        Ok((key, width, height, false, Arc::new(texels)))
+    };
     match &t.source {
         world::TextureSource::HdrPixels { width, height, flip_y, rgba } => {
             let raw_bytes: &[u8] = bytemuck::cast_slice(rgba.as_slice());
@@ -1295,16 +1309,8 @@ pub fn texture_hdr(t: &world::Texture, assets: &Path) -> Result<(String, u32, u3
             let (w, h, texels) = crate::files::hdr_from_bytes(bytes).context("encoded hdri")?;
             Ok((key, w, h, false, Arc::new(texels)))
         }
-        world::TextureSource::Pixels { width, height, rgba } | world::TextureSource::Stream { width, height, rgba, .. } => {
-            let key = bytes_key(&format!("hdri_px{width}x{height}s{}", t.srgb as u8), rgba);
-            let count = (*width as usize) * (*height as usize);
-            anyhow::ensure!(rgba.len() == count * 4, "hdri pixels: expected {} bytes, got {}", count * 4, rgba.len());
-            let texels: Vec<[f32; 4]> = rgba
-                .chunks_exact(4)
-                .map(|p| [srgb_to_linear(p[0], t.srgb), srgb_to_linear(p[1], t.srgb), srgb_to_linear(p[2], t.srgb), p[3] as f32 / 255.0])
-                .collect();
-            Ok((key, *width, *height, false, Arc::new(texels)))
-        }
+        world::TextureSource::Shared(img) => pixels(img.width(), img.height(), img.as_raw()),
+        world::TextureSource::Pixels { width, height, rgba } | world::TextureSource::Stream { width, height, rgba, .. } => pixels(*width, *height, rgba),
     }
 }
 
@@ -1350,6 +1356,11 @@ impl HostModel {
     /// 放置其实例；不烘焙节点矩阵，不经过节点名，保留原 glTF 着色与介质校验。
     pub fn register_meshes(gltf: skin::Gltf) -> Result<Self> {
         Self::publish(skin::Model::mesh_library(gltf)?)
+    }
+
+    /// 接收宿主已规范化的图像表。挂载静态局部网格或完整骨骼模型时都共享原像素。
+    pub fn register_shared(data: skin::ModelData, local_meshes: bool) -> Result<Self> {
+        Self::publish(skin::Model::decode(data, local_meshes)?)
     }
 
     fn publish(model: skin::Model) -> Result<Self> {
@@ -1685,31 +1696,13 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         m.dedup();
         m
     };
-    let (decoded, model_images) = rayon::join(
+    // 模型在导入时已经规范化，预热文件缓存即可，无需单独的 converted 图像表。
+    let (decoded, ready) = rayon::join(
         || used.par_iter().filter_map(|tid| w.textures.get(tid).map(|t| Ok((*tid, texture_image(t, assets)?)))).collect::<Result<HashMap<u32, (String, Arc<image::RgbaImage>)>>>(),
-        || -> Result<HashMap<String, Arc<image::RgbaImage>>> {
-            // The images the models' materials use, as RGBA too (gltf_material), keyed as gltf_material keys them.
-            let glbs = models.par_iter().map(|uri| Ok((*uri, model_gltf(uri, assets)?))).collect::<Result<Vec<_>>>()?;
-            let mut images: Vec<(String, &gltf::image::Data)> = vec![];
-            for (uri, m) in &glbs {
-                let (doc, _, data) = &m.gltf;
-                let mut used: Vec<usize> = doc
-                    .materials()
-                    .flat_map(|gm| {
-                        let pbr = gm.pbr_metallic_roughness();
-                        [pbr.base_color_texture().map(|t| t.texture()), pbr.metallic_roughness_texture().map(|t| t.texture()), gm.normal_texture().map(|t| t.texture()), gm.emissive_texture().map(|t| t.texture()), gm.occlusion_texture().map(|t| t.texture())]
-                    })
-                    .flatten()
-                    .map(|t| t.source().index())
-                    .collect();
-                used.sort_unstable();
-                used.dedup();
-                images.extend(used.into_iter().filter_map(|i| data.get(i).map(|d| (format!("{uri}#img{i}"), d))));
-            }
-            images.into_par_iter().map(|(k, d)| Ok((k, Arc::new(to_rgba(d)?)))).collect()
-        },
+        || models.par_iter().try_for_each(|uri| model_gltf(uri, assets).map(drop)),
     );
-    let (decoded, model_images) = (decoded?, model_images?);
+    ready?;
+    let decoded = decoded?;
     for id in ids {
         let mut tex = |tid: u32, srgb_default: bool| -> Result<i32> {
             let t = w.textures.get(&tid).ok_or_else(|| anyhow!("unknown texture {tid}"))?;
@@ -1903,7 +1896,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                         Some(i) => *i,
                         None => {
                             let name = gm.as_ref().and_then(|g| g.name()).unwrap_or_default().to_string();
-                            let mut gpu = gltf_material(gm, images, uri, &mut |key, wrap, img| texcache.add(key, wrap, img), &model_images)?;
+                            let mut gpu = gltf_material(gm, images, uri, &mut |key, wrap, img| texcache.add(key, wrap, img))?;
                             // The first function whose prefix the material's name starts with, on the glTF shading.
                             if let Some(f) = functions.iter().find(|f| name.starts_with(f.prefix.as_str())) {
                                 let mut tex = |tid: u32, srgb_default: bool| -> Result<i32> {
@@ -2355,12 +2348,9 @@ pub fn aerial_params(sky: &Sky) -> [f32; 4] {
     }
 }
 
-/// `converted`: the model images already in RGBA, by texture key (scene::build converts them up front, in parallel).
-/// A model's material as the GPU has it. `texture((key, sRGB), wrap, image)` gives a texture's slot, and decodes the
-/// image only where the texture is not there yet: the build's set (`TexCache`), or the pages of a scene that runs
-/// (live/edits.rs `place_models`). `converted`: images decoded before.
+/// 静态建场和运行时增量放置共用导入后的 RGBA 引用，只按材质槽选择 sRGB。
 #[allow(clippy::type_complexity)]
-pub fn gltf_material(gm: Option<gltf::Material>, images: &[gltf::image::Data], key: &str, texture: &mut dyn FnMut((String, bool), bool, &mut dyn FnMut() -> Result<Arc<image::RgbaImage>>) -> Result<i32>, converted: &HashMap<String, Arc<image::RgbaImage>>) -> Result<GpuMaterial> {
+pub fn gltf_material(gm: Option<gltf::Material>, images: &[Arc<image::RgbaImage>], key: &str, texture: &mut dyn FnMut((String, bool), bool, &mut dyn FnMut() -> Result<Arc<image::RgbaImage>>) -> Result<i32>) -> Result<GpuMaterial> {
     let Some(gm) = gm else {
         return Ok(GpuMaterial { base_color: [1.0, 1.0, 1.0, 1.0], params: [0.0, 1.0, 0.5, 1.0], tex0: [-1; 4], tex1: [-1, -1, 0, 0], uv: [1.0, 1.0, 0.0, 0.0], ..Default::default() });
     };
@@ -2368,8 +2358,7 @@ pub fn gltf_material(gm: Option<gltf::Material>, images: &[gltf::image::Data], k
         let Some(t) = t else { return Ok(-1) };
         let src = t.source().index();
         let k = format!("{key}#img{src}");
-        let pre = converted.get(&k).cloned();
-        texture((k, srgb), true, &mut || pre.clone().map_or_else(|| Ok(Arc::new(to_rgba(&images[src])?)), Ok))
+        texture((k, srgb), true, &mut || images.get(src).cloned().context("missing material image"))
     };
     let pbr = gm.pbr_metallic_roughness();
     // 旧 glTF 工作流直接使用 RGB 镜面反射率与线性 gloss alpha，不烘焙或替换输入贴图。
@@ -2444,12 +2433,12 @@ fn encode_interior(out: &mut GpuMaterial, v: desc::Interior) -> Result<()> {
     Ok(())
 }
 
-fn to_rgba(img: &gltf::image::Data) -> Result<image::RgbaImage> {
+pub(crate) fn to_rgba(img: gltf::image::Data) -> Result<image::RgbaImage> {
     use gltf::image::Format;
     let (w, h) = (img.width, img.height);
-    let px = &img.pixels;
+    let px = img.pixels;
     let rgba: Vec<u8> = match img.format {
-        Format::R8G8B8A8 => px.clone(),
+        Format::R8G8B8A8 => px,
         Format::R8G8B8 => px.chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
         // Two channels decode from grey + alpha PNGs (glTF labels, cutouts).
         Format::R8G8 => px.chunks(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
@@ -2904,7 +2893,7 @@ fn interior_gltf_requires_explicit_solid_boundary() {
         }]});
         let doc = gltf::Gltf::from_slice(&serde_json::to_vec(&data).unwrap()).unwrap();
         let material = doc.materials().next().unwrap();
-        gltf_material(Some(material), &[], "slab", &mut |_, _, _| unreachable!(), &HashMap::new())
+        gltf_material(Some(material), &[], "slab", &mut |_, _, _| unreachable!())
     };
     let solid = load(0.1, true).unwrap();
     assert_ne!(solid.tex1[2] & MAT_INTERIOR, 0);
@@ -3074,6 +3063,15 @@ mod instance_tests {
         assert_eq!((w[h1], w[h1 + 3], w[w[h1 + 7] as usize]), (1, 1, 1));
         assert_eq!(w.len(), l.head.len() + l.blob_words);
         assert_eq!((w[11], w[h1 + 11]), (3, 0), "data lengths");
+    }
+
+    #[test]
+    fn shared_image_keeps_host_allocation() {
+        let image = Arc::new(image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 255])));
+        let tex = world::Texture { source: world::TextureSource::Shared(image.clone()), srgb: true, wrap: true, repeat: [1.; 2], offset: [0.; 2] };
+        let (_, pixels) = texture_image(&tex, Path::new("")).unwrap();
+        assert!(Arc::ptr_eq(&image, &pixels));
+        assert_eq!(texture_hdr(&tex, Path::new("")).unwrap().4[0], [1., 0., 0., 1.]);
     }
 
     #[test]

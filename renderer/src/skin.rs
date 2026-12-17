@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 pub type Gltf = (gltf::Document, Vec<gltf::buffer::Data>, Vec<gltf::image::Data>);
+/// 场景只读的线性地址 RGBA8 图像；材质槽决定色彩空间。
+pub type ModelData = (gltf::Document, Vec<gltf::buffer::Data>, Vec<Arc<image::RgbaImage>>);
 
 /// One triangle primitive, decoded once.
 struct Prim {
@@ -92,7 +94,7 @@ pub struct Clip {
 
 /// A glTF file with its primitives decoded and its clips (on first use).
 pub struct Model {
-    pub gltf: Gltf,
+    pub gltf: ModelData,
     /// In the order the renderer emits them (depth first, as before posing existed).
     prims: Vec<Prim>,
     // 仅宿主显式注册的静态网格库使用。键是 mesh 索引的十进制表示，不和普通节点名混用。
@@ -159,14 +161,22 @@ pub fn skin_corner(c: &SkinCorner, palette: &[PaletteRows]) -> (Vec3, Vec3, Vec3
 
 impl Model {
     pub fn new(gltf: Gltf) -> Result<Model> {
-        Self::decode(gltf, false)
+        Self::decode(Self::normalize(gltf)?, false)
     }
 
     pub(crate) fn mesh_library(gltf: Gltf) -> Result<Model> {
-        Self::decode(gltf, true)
+        Self::decode(Self::normalize(gltf)?, true)
     }
 
-    fn decode(gltf: Gltf, library: bool) -> Result<Model> {
+    // 文件加载器和宿主到这里已经具有同一数据契约，后续实例化不再转换或复制图片。
+    fn normalize((doc, buffers, images): Gltf) -> Result<ModelData> {
+        use rayon::prelude::*;
+        let pixels = images.into_par_iter().map(|img| crate::scene::to_rgba(img).map(Arc::new)).collect::<Result<_>>()?;
+        Ok((doc, buffers, pixels))
+    }
+
+    pub(crate) fn decode(gltf: ModelData, library: bool) -> Result<Model> {
+        anyhow::ensure!(gltf.0.images().len() == gltf.2.len(), "model image count mismatch");
         let mut local_meshes = library.then(HashMap::new);
         let (doc, bufs, _) = &gltf;
         let scene = doc.default_scene().or_else(|| doc.scenes().next()).ok_or_else(|| anyhow!("glb without scene"))?;

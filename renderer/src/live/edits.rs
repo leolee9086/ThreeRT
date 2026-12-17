@@ -1793,7 +1793,7 @@ impl LiveCore {
                 };
                 let gltf_mat = idx.and_then(|i| doc.materials().nth(i));
                 let name = gltf_mat.as_ref().and_then(|m| m.name()).unwrap_or_default().to_string();
-                let mut gm = scene::gltf_material(gltf_mat, images, uri, &mut texture, &Default::default())?;
+                let mut gm = scene::gltf_material(gltf_mat, images, uri, &mut texture)?;
                 // The first function whose prefix the material's name starts with, on the glTF shading (its textures
                 // the world's, as the build places them).
                 if let Some(f) = functions.iter().find(|f| name.starts_with(f.prefix.as_str())) {
