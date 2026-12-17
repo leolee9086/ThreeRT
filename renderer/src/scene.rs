@@ -1343,9 +1343,19 @@ fn host_models() -> &'static HostModels {
 pub struct HostModel { key: String, model: Arc<skin::Model> }
 impl HostModel {
     pub fn register(gltf: skin::Gltf) -> Result<Self> {
+        Self::publish(skin::Model::new(gltf)?)
+    }
+
+    /// 宿主保留节点树。只解码一次共享 mesh，外部用 Kind::Model { nodes: Some(vec![mesh.to_string()]), .. }
+    /// 放置其实例；不烘焙节点矩阵，不经过节点名，保留原 glTF 着色与介质校验。
+    pub fn register_meshes(gltf: skin::Gltf) -> Result<Self> {
+        Self::publish(skin::Model::mesh_library(gltf)?)
+    }
+
+    fn publish(model: skin::Model) -> Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let key = format!("threert-host-{}.glb", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let model = Arc::new(skin::Model::new(gltf)?);
+        let model = Arc::new(model);
         host_models().lock().unwrap().insert(key.clone(), Arc::downgrade(&model));
         Ok(Self { key, model })
     }

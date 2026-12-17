@@ -95,6 +95,8 @@ pub struct Model {
     pub gltf: Gltf,
     /// In the order the renderer emits them (depth first, as before posing existed).
     prims: Vec<Prim>,
+    // 仅宿主显式注册的静态网格库使用。键是 mesh 索引的十进制表示，不和普通节点名混用。
+    local_meshes: Option<HashMap<String, std::ops::Range<usize>>>,
     parents: Vec<Option<usize>>,
     /// Nodes by name (the first of a name), for poses that name them (`desc::Animation::nodes`).
     names: HashMap<String, usize>,
@@ -157,6 +159,15 @@ pub fn skin_corner(c: &SkinCorner, palette: &[PaletteRows]) -> (Vec3, Vec3, Vec3
 
 impl Model {
     pub fn new(gltf: Gltf) -> Result<Model> {
+        Self::decode(gltf, false)
+    }
+
+    pub(crate) fn mesh_library(gltf: Gltf) -> Result<Model> {
+        Self::decode(gltf, true)
+    }
+
+    fn decode(gltf: Gltf, library: bool) -> Result<Model> {
+        let mut local_meshes = library.then(HashMap::new);
         let (doc, bufs, _) = &gltf;
         let scene = doc.default_scene().or_else(|| doc.scenes().next()).ok_or_else(|| anyhow!("glb without scene"))?;
         let mut parents = vec![None; doc.nodes().len()];
@@ -179,6 +190,11 @@ impl Model {
             let node = doc.nodes().nth(ni).unwrap();
             let Some(mesh) = node.mesh() else { continue };
             let first = checked.insert(mesh.index());
+            if library {
+                anyhow::ensure!(node.skin().is_none(), "蒙皮实例需要骨骼绑定，不能作为静态网格库");
+                if !first { continue; }
+            }
+            let start = prims.len();
             let mut boundaries = std::collections::BTreeMap::<usize, crate::interior_boundary::Boundary>::new();
             for prim in mesh.primitives() {
                 let optical = first && prim.material().extension_value("RAYWEFT_interior").is_some();
@@ -214,6 +230,9 @@ impl Model {
                 }
                 prims.push(p);
             }
+            if let Some(index) = &mut local_meshes {
+                index.insert(mesh.index().to_string(), start..prims.len());
+            }
             for (mat, boundary) in boundaries {
                 boundary.check().map_err(|e| anyhow!("RAYWEFT_interior 网格 {} 材质 {mat}: {e}", mesh.index()))?;
             }
@@ -224,7 +243,7 @@ impl Model {
                 names.entry(name.to_string()).or_insert(n.index());
             }
         }
-        Ok(Model { gltf, prims, parents, names, clips: Mutex::new(HashMap::new()) })
+        Ok(Model { gltf, prims, local_meshes, parents, names, clips: Mutex::new(HashMap::new()) })
     }
 
     /// Whether the file can be posed (has skins or animations).
@@ -476,6 +495,12 @@ impl Model {
     /// The file's materials the triangles of `triangles(.., only, ..)` have, each once, in the primitives' order (None:
     /// the file's default one).
     pub fn used_materials(&self, only: Option<&[String]>) -> Vec<Option<usize>> {
+        if let Some(index) = &self.local_meshes {
+            let Some([key]) = only else { return vec![] };
+            let Some(span) = index.get(key) else { return vec![] };
+            let mut seen = std::collections::HashSet::new();
+            return self.prims[span.clone()].iter().filter_map(|p| seen.insert(p.material).then_some(p.material)).collect();
+        }
         let nodes: Vec<gltf::Node> = self.gltf.0.nodes().collect();
         let mut out = vec![];
         for p in &self.prims {
@@ -519,21 +544,34 @@ impl Model {
     /// restricted to the mesh nodes named in `only`.
     pub fn triangles(&self, world: Mat4, only: Option<&[String]>, pose: Option<&desc::Animation>) -> Result<Vec<ModelTri>> {
         let (doc, bufs, _) = &self.gltf;
-        let globals = self.globals(pose)?;
-        let nodes: Vec<gltf::Node> = doc.nodes().collect();
+        // 独立放置时跳过节点遍历和整场姿态求解；同一 mesh 的多次放置共用引擎 mesh_of。
+        let (prims, placement) = if let Some(index) = &self.local_meshes {
+            anyhow::ensure!(pose.is_none(), "静态网格库不接收动画");
+            let Some([key]) = only else { return Err(anyhow!("请指定一个局部网格")) };
+            let span = index.get(key).ok_or_else(|| anyhow!("未知局部网格 {key}"))?;
+            (&self.prims[span.clone()], None)
+        } else {
+            (&self.prims[..], Some((self.globals(pose)?, doc.nodes().collect::<Vec<_>>())))
+        };
         let mut skins: HashMap<usize, Vec<Mat4>> = HashMap::new();
         let mut out = vec![];
         // (A skinned primitive's matrix a vertex, where it has tangents: they follow their joints as its normals do.)
         let mut blends: Vec<Mat4> = vec![];
-        for p in &self.prims {
-            let node = &nodes[p.node];
-            if only.is_some_and(|names| !node.name().is_some_and(|nm| names.iter().any(|x| x == nm))) {
-                continue;
-            }
+        for p in prims {
+            let (m, skin) = if let Some((globals, nodes)) = &placement {
+                let node = &nodes[p.node];
+                if only.is_some_and(|names| !node.name().is_some_and(|nm| names.iter().any(|x| x == nm))) {
+                    continue;
+                }
+                (world * globals[p.node], node.skin())
+            } else {
+                (world, None)
+            };
             blends.clear();
-            let (pos, nrm): (Vec<Vec3>, Option<Vec<Vec3>>) = match (&p.skin, node.skin()) {
+            let (pos, nrm): (Vec<Vec3>, Option<Vec<Vec3>>) = match (&p.skin, skin) {
                 (Some((joints, weights)), Some(skin)) => {
                     // glTF: a skinned mesh ignores its node's transform; joints place it (relative to the scene root).
+                    let (globals, _) = placement.as_ref().expect("蒙皮只能出现在完整场景中");
                     let mats = skins.entry(skin.index()).or_insert_with(|| {
                         let ibm: Vec<Mat4> = skin.reader(|b| Some(&bufs[b.index()])).read_inverse_bind_matrices().map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect()).unwrap_or_default();
                         skin.joints().enumerate().map(|(k, j)| world * globals[j.index()] * ibm.get(k).copied().unwrap_or(Mat4::IDENTITY)).collect()
@@ -564,12 +602,11 @@ impl Model {
                     (pos, nrm)
                 }
                 _ => {
-                    let m = world * globals[p.node];
                     let nm = Mat3::from_mat4(m).inverse().transpose();
                     (p.positions.iter().map(|v| m.transform_point3(*v)).collect(), p.normals.as_ref().map(|n| n.iter().map(|v| (nm * *v).normalize_or_zero()).collect()))
                 }
             };
-            let m = if p.skin.is_some() { world } else { world * globals[p.node] };
+            let m = if p.skin.is_some() { world } else { m };
             let mirrored = m.determinant() < 0.0;
             for t in p.indices.chunks_exact(3) {
                 let (a, b, c) = if mirrored { (t[0], t[2], t[1]) } else { (t[0], t[1], t[2]) };
@@ -635,6 +672,21 @@ mod tests {
     /// A rigid model: node "arm" (animated: 0 -> 2 m up over 1 s) holding "hand" (a triangle, 1 m along x), and a
     /// static "base" (the same triangle 5 m along z).
     const RIGID: &str = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,2]}],"nodes":[{"name":"arm","children":[1]},{"name":"hand","mesh":0,"translation":[1,0,0]},{"name":"base","mesh":0,"translation":[0,0,5]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"buffers":[{"byteLength":76,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAIAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAA=="}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6},{"buffer":0,"byteOffset":44,"byteLength":8},{"buffer":0,"byteOffset":52,"byteLength":24}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"},{"bufferView":2,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},{"bufferView":3,"componentType":5126,"count":2,"type":"VEC3"}],"animations":[{"name":"move","channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":2,"output":3,"interpolation":"LINEAR"}]}]}"#;
+
+    #[test]
+    fn local_mesh_is_shared_and_placed_once() {
+        let data = || gltf::import_slice(RIGID.as_bytes()).unwrap();
+        let m = Model::mesh_library(data()).unwrap();
+        assert_eq!(m.prims.len(), 1);
+        let only = ["0".to_owned()];
+        assert_eq!(m.used_materials(Some(&only)), vec![None]);
+        let t = m.triangles(Mat4::from_translation(Vec3::Y), Some(&only), None).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].p, [Vec3::Y, Vec3::Y + Vec3::X, 2. * Vec3::Y]);
+        assert!(m.triangles(Mat4::IDENTITY, Some(&["hand".into()]), None).is_err());
+        let normal = Model::new(data()).unwrap();
+        assert_eq!(normal.triangles(Mat4::IDENTITY, Some(&["hand".into()]), None).unwrap()[0].p[0], Vec3::X);
+    }
 
     #[test]
     fn rigid_split_moves_the_animated_subtree() {
