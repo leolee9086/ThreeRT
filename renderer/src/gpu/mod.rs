@@ -19,7 +19,7 @@ mod tests;
 pub use compiler::*;
 pub use effects::*;
 pub use textures_blas::*;
-use compiler::{guard_room, kernel_checks, KernelMaker, ModuleCache, PipelineMap};
+use compiler::{guard_room, KernelMaker, ModuleCache, PipelineMap};
 use effects::{gpu_particle_source, grid_texture, particle_source, GpuParticleSystemGpu, ParticleSystemGpu};
 use textures_blas::BLAS_BATCH_TRIS;
 
@@ -97,9 +97,7 @@ impl Gpu {
         let v = KernelVariant { runtime_view: true, native_tier: self.is_native_tier(), subgroups: self.subgroups,
             merged: self.merged, whole_tables: self.whole_tables, guard: loop_guard_of(false),
             ..KernelVariant::new(true, self.switches, F_INTERIOR) };
-        let code = kernel_wgsl(&self.source, &v);
-        let module = unsafe { self.device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor {
-            label: Some("view-runtime"), source: wgpu::ShaderSource::Wgsl(code.into()) }, kernel_checks()) };
+        let module = compiler::builtin_module(&self.device, &self.source, &v, "view-runtime");
         // 固定设备任务按实测编译成本从重到轻取用。顺序只影响调度，不按场景裁剪入口。
         let mut entries = vec!["main"];
         if !self.merged { entries.push("finish"); }
@@ -165,8 +163,8 @@ pub struct Gpu {
     transfer_gate: std::sync::Arc<std::sync::Mutex<()>>,
     /// Kernel source (hardware or software traversal spliced in); scenes with material functions get their own module.
     source: std::sync::Arc<String>,
-    /// The kernel as written: a scene without features that change the source or functions of its own.
-    module: wgpu::ShaderModule,
+    /// 固定视口与通用模块独立，通用绘制及后台预热共享此设备级实例。
+    base_kernel: std::sync::Arc<compiler::BaseKernel>,
     /// The merged binding layout (merged.rs): a browser's, where a stage has eight storage buffers. Natively with
     /// THREERT_MERGED=1 (software traversal, the device held to eight too).
     pub merged: bool,
@@ -977,6 +975,19 @@ impl Gpu {
         factory: Option<DeviceFactory>,
         ready: impl FnOnce(&wgpu::Instance, &wgpu::Adapter, &wgpu::Device, &wgpu::Queue, bool),
     ) -> Result<Gpu> {
+        // 保留原通用构造契约：返回时基础内核已经过编译。
+        let gpu = Self::new_async_device_with_factory(options, factory, ready).await?;
+        gpu.base_kernel.get(&gpu.device, &gpu.source);
+        Ok(gpu)
+    }
+
+    /// 仅准备共享设备、布局及缓存。固定视口宿主随后调用 `into_fixed_view`，
+    /// 在发布渲染器之前一次备齐所有视口入口。纯光栅预览也可直接使用设备。
+    pub async fn new_async_device_with_factory(
+        options: GpuOptions,
+        factory: Option<DeviceFactory>,
+        ready: impl FnOnce(&wgpu::Instance, &wgpu::Adapter, &wgpu::Device, &wgpu::Queue, bool),
+    ) -> Result<Gpu> {
         let explicit = wgpu::Backends::from_env();
         let select = async |backends| {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -1110,11 +1121,10 @@ impl Gpu {
         let switches = options.kernel;
         let approx = options.approx.unwrap_or(A_DEFAULT) & A_LIVE;
         let src = kernel_template();
-        // Bounds checks are not needed: all indices come from our own BVH / scene builder.
-        let module = unsafe {
-            let wgsl = kernel_wgsl(&src, &KernelVariant { native_tier, subgroups, merged, whole_tables, guard: loop_guard_of(false), ..KernelVariant::new(hwrt, switches, 0) });
-            device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }, kernel_checks())
-        };
+        let base_kernel = std::sync::Arc::new(compiler::BaseKernel::new(KernelVariant {
+            native_tier, subgroups, merged, whole_tables, guard: loop_guard_of(false),
+            ..KernelVariant::new(hwrt, switches, 0)
+        }));
         let [entries, live_entries, tl_entries] = kernel_layout_entries(LayoutShape { hwrt, native_tier, merged, whole_tables, guard: guard_room(hwrt) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
         let live_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("live"), entries: &live_entries });
@@ -1151,7 +1161,7 @@ impl Gpu {
             dlss_sdk,
             #[cfg(dlss)]
             dlss_rr,
-            instance, adapter, timestamps, tier, subgroups, max_stage_storage_buffers, device, queue, adapter_info, whole_tables, switches, approx, approx_default: approx, pipeline_cache, transfer_gate: Default::default(), source: std::sync::Arc::new(src), module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), warming: Default::default(), layout, live_layout, no_live, no_live_bufs, no_grid_view, grid_layout, fill: Default::default(), weigh: Default::default(), hwrt, pages: Default::default(), streams: Default::default(), tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl, tl_pipelines: Default::default(), kernel_passes: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(),
+            instance, adapter, timestamps, tier, subgroups, max_stage_storage_buffers, device, queue, adapter_info, whole_tables, switches, approx, approx_default: approx, pipeline_cache, transfer_gate: Default::default(), source: std::sync::Arc::new(src), base_kernel, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), warming: Default::default(), layout, live_layout, no_live, no_live_bufs, no_grid_view, grid_layout, fill: Default::default(), weigh: Default::default(), hwrt, pages: Default::default(), streams: Default::default(), tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl, tl_pipelines: Default::default(), kernel_passes: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(),
         })
     }
 
@@ -1242,7 +1252,7 @@ impl Gpu {
         KernelMaker {
             device: self.device.clone(),
             source: self.source.clone(),
-            module: self.module.clone(),
+            base_kernel: self.base_kernel.clone(),
             variant: KernelVariant { native_tier: self.is_native_tier(), subgroups: self.subgroups, merged: self.merged, whole_tables: self.whole_tables, ..KernelVariant::new(self.hwrt, self.switches, 0) },
             layout: self.pipeline_layout.clone(),
             tl_layout: self.tl_pipeline_layout.clone(),
@@ -1349,11 +1359,11 @@ impl Gpu {
     /// The radiance cache's per-frame resolve (pathtrace.wgsl `cache_resolve`; kernel bind groups).
     pub fn cache_resolve_pipeline(&self) -> wgpu::ComputePipeline {
         if let Some(set) = &self.fixed_view { return set.passes["cache_resolve"].clone(); }
-        let module = &self.module;
+        let module = self.base_kernel.get(&self.device, &self.source);
         let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("cache resolve"),
             layout: Some(&self.pipeline_layout),
-            module: &module,
+            module,
             entry_point: Some("cache_resolve"),
             compilation_options: Default::default(),
             cache: self.cache(),

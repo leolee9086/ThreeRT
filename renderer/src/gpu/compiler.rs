@@ -401,6 +401,41 @@ fn shared_pipeline<K: Eq + std::hash::Hash>(map: &PipelineMap<K>, key: K, make: 
     (pipeline.clone(), made)
 }
 
+/// 内置 WESL 先生成设备对应的 WGSL，驱动管线缓存只覆盖后续阶段。
+/// 按模块分别记录前端耗时，避免把它误计到创建计算管线或场景加载。
+pub(super) fn builtin_module(device: &wgpu::Device, source: &str, variant: &KernelVariant, label: &'static str) -> wgpu::ShaderModule {
+    let timing = std::env::var_os("THREERT_GPU_TIMING").map(|_| Instant::now());
+    let wgsl = kernel_wgsl(source, variant);
+    let assembled = timing.map(|start| start.elapsed());
+    // 内置内核只索引渲染器生成的 BVH 和场景表，沿用设备核的索引检查设置。
+    let module = unsafe { device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor {
+        label: Some(label), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }, kernel_checks()) };
+    if let (Some(start), Some(assembly)) = (timing, assembled) {
+        eprintln!("kernel_module={label} wesl_us={} shader_us={}", assembly.as_micros(), (start.elapsed() - assembly).as_micros());
+    }
+    module
+}
+
+/// 每台设备一份通用内核。固定视口拥有完整的独立入口集，只有真正使用
+/// 通用管线时才需要此模块。保存创建设备时的布局与循环保护设置。
+pub(super) struct BaseKernel {
+    variant: KernelVariant,
+    compiled: std::sync::OnceLock<wgpu::ShaderModule>,
+}
+
+impl BaseKernel {
+    pub(super) fn new(variant: KernelVariant) -> Self {
+        Self { variant, compiled: Default::default() }
+    }
+
+    pub(super) fn get(&self, device: &wgpu::Device, source: &str) -> &wgpu::ShaderModule {
+        self.compiled.get_or_init(|| builtin_module(device, source, &self.variant, "pathtrace"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn initialized(&self) -> bool { self.compiled.get().is_some() }
+}
+
 /// What a kernel variant's module and pipelines are made from and kept in: a device's, cloned to the thread that
 /// makes a variant the frame does not wait for (`Gpu::warm_kernel`). A variant is looked up, made without a lock
 /// held (a compile takes long, and the frame looks its own up meanwhile), then kept; made twice at once, the first
@@ -409,8 +444,8 @@ fn shared_pipeline<K: Eq + std::hash::Hash>(map: &PipelineMap<K>, key: K, make: 
 pub(super) struct KernelMaker {
     pub(super) device: wgpu::Device,
     pub(super) source: std::sync::Arc<String>,
-    /// The kernel as written (`Gpu::module`).
-    pub(super) module: wgpu::ShaderModule,
+    /// Shared with the device and its background warm-up jobs.
+    pub(super) base_kernel: std::sync::Arc<BaseKernel>,
     /// The device's part of a variant (its features 0, its guard a kernel's own).
     pub(super) variant: KernelVariant,
     pub(super) layout: wgpu::PipelineLayout,
@@ -426,7 +461,7 @@ impl KernelMaker {
     pub(super) fn module(&self, k: &Kernel) -> wgpu::ShaderModule {
         let patches = k.features & F_SOURCE;
         if patches == 0 && k.functions.is_empty() && k.volume_functions.is_empty() && k.geometry_functions.is_empty() {
-            return self.module.clone();
+            return self.base_kernel.get(&self.device, &self.source).clone();
         }
         if let Some(m) = self.modules.lock().unwrap().get(&(k.hash, patches)) {
             return m.clone();

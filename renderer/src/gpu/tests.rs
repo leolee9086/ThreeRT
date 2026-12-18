@@ -54,6 +54,29 @@ fn fixed_view_call_sites() {
     }
 }
 
+/// 通用宿主仍拿到编译好的基础模块，设备入口的首个普通调用按需补齐它。
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "requires a native GPU"]
+fn base_kernel_device_only() {
+    let eager = Gpu::new().unwrap();
+    assert!(eager.base_kernel.initialized());
+    drop(eager);
+    let gpu = pollster::block_on(Gpu::new_async_device_with_factory(
+        GpuOptions::from_env(), None, |_, _, _, _, _| {},
+    )).unwrap();
+    assert!(!gpu.base_kernel.initialized());
+    let maker = gpu.maker();
+    let _resolve = gpu.cache_resolve_pipeline();
+    assert!(gpu.base_kernel.initialized());
+    let kernel = Kernel {
+        features: 0, functions: String::new(), volume_functions: String::new(),
+        geometry_functions: String::new(), hash: 0, approx: gpu.approx,
+    };
+    // 预热线程的构造器可以早于首次编译，仍应取得同一设备模块。
+    assert_eq!(&maker.module(&kernel), gpu.base_kernel.get(&gpu.device, &gpu.source));
+}
+
 /// 不读取任何场景，直接计量设备固定入口的准备；由外部指定隔离缓存目录。
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -78,7 +101,10 @@ fn fixed_view_device_only() {
         }
     }
     let start = Instant::now();
-    let gpu = Gpu::new().unwrap();
+    let gpu = pollster::block_on(Gpu::new_async_device_with_factory(
+        GpuOptions::from_env(), None, |_, _, _, _, _| {},
+    )).unwrap();
+    assert!(!gpu.base_kernel.initialized());
     eprintln!("device_only adapter={} device_ms={}", gpu.adapter_info.name, start.elapsed().as_millis());
     let batch = gpu.pipeline_batch();
     let before = Instant::now();
@@ -86,6 +112,8 @@ fn fixed_view_device_only() {
     let prepared = before.elapsed();
     drop(batch);
     let set = gpu.fixed_view().unwrap();
+    let _resolve = gpu.cache_resolve_pipeline();
+    assert!(!gpu.base_kernel.initialized(), "固定入口齐备后仍应跳过通用内核");
     assert!(gpu.fill.get().is_some() && gpu.weigh.get().is_some());
     assert!(gpu.pipelines.lock().unwrap().is_empty() && gpu.kernel_passes.lock().unwrap().is_empty());
     eprintln!("device_only entries={} prepare_ms={} save_ms={}", set.passes.len()+1, prepared.as_millis(), (before.elapsed()-prepared).as_millis());
