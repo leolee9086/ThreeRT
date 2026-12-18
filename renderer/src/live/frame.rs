@@ -896,7 +896,11 @@ impl LiveCore {
             size: [w, h, self.frame, (self.reset || cut || reconstruction.history_free()) as u32],
             misc: [self.view.exposure, cap, self.vignette, b.on as u32 as f32],
             misc2: [1.0, SAMPLE_CEILING, shutter, spp.max(1) as f32],
-            mode: [self.view_mode, self.reconstructor.white_units() as u32, self.live_lighting() as u32, (self.path_film || reconstruction.raw_signal()) as u32],
+            mode: [
+                self.view_mode, self.reconstructor.white_units() as u32,
+                self.live_lighting() as u32 | ((self.emitter_motion as u32) << 1),
+                (self.path_film || reconstruction.raw_signal()) as u32,
+            ],
             post: self.post,
             ae: self.view.exposure_settings.ae,
             ae2: self.view.exposure_settings.ae2,
@@ -1228,6 +1232,7 @@ impl LiveCore {
         self.prev_isz = (iw, ih);
         self.prev_decoupled = decoupled;
         self.lreuse_fresh = !ran_lreuse;
+        self.emitter_motion = false;
         self.ireuse_fresh = !ran_ireuse;
         let cu = cam.uniform(self.aspect);
         self.light_tiles = tiles_on.then_some((layout::light_tiles(iw), tile_at.0 | tile_at.1 << 16, (iw, ih), [cu.pos, cu.fwd, cu.right, cu.up]));

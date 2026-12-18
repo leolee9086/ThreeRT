@@ -270,6 +270,62 @@ fn supported_irradiance(centre: vec2<i32>, z: f32, n: vec3<f32>, colour: vec3<f3
     return colour * (1.0 - removed / y);
 }
 
+// 旧控制图跟踪过去的变化。发光几何移动时，再看这一帧同表面邻居相对各自历史的
+// 漫反射亮度变化。中心样本不参与自己的权重选择，避免偏爱亮噪点。只传变化比例，
+// 不把邻居的颜色混入中心；罕见光路连续几次未命中时，旧矩估计的噪声仍然有效。
+struct EmitterResponse {
+    gain: f32,   // 对应同方向的连续渐变，先修正旧历史的亮度。
+    drop: f32,   // 有显著跳变时，仍要减少旧样本的权重。
+}
+fn emitter_response(pixel: vec2<i32>, prev: vec2<i32>, n: vec3<f32>, t: f32, z: f32) -> EmitterResponse {
+    var count = 0.0;
+    var total = 0.0;
+    var squares = 0.0;
+    var noise = 0.0;
+    var previous = 0.0;
+    let inv_spp = 1.0 / max(L.misc2.w, 1.0);
+    let ceiling = sample_clamp();
+    let floor_l = CHART_DARK / max(exposure_scale(), 1.0e-8);
+    // 两个稀疏环，避免全取高度相关的近邻；运动边界两侧的点不能互相投票。
+    for (var k = 0; k < 16; k++) {
+        let ray = k & 7;
+        let tap = ray + select(0, 1, ray >= 4);
+        let offset = vec2<i32>(tap % 3 - 1, tap / 3 - 1) * select(1, 3, k >= 8);
+        let c = pixel + offset;
+        let p = prev + offset;
+        if (any(c < vec2<i32>(0)) || any(c >= vec2<i32>(L.isz.xy)) ||
+            any(p < vec2<i32>(0)) || any(p >= vec2<i32>(L.isz.zw))) { continue; }
+        let j = u32(c.y) * L.isz.x + u32(c.x);
+        let v = sample_px[j].color;
+        if (v.w <= 0.0 || abs(v.w - t) >= 0.04 * t + 0.002 || dot(sample_px[j].normal.xyz, n) < 0.8) { continue; }
+        if (!same_surface(p.x, p.y, z, n, t)) { continue; }
+        let i = last_half(u32(p.y) * L.isz.z + u32(p.x));
+        let old = diffuse_mom[i];
+        if (old.w <= 0.0 || non_finite(v.rgb)) { continue; }
+        // 与中心相同的单帧上限、样本数和反照率去调制。
+        let raw = v.rgb * inv_spp;
+        let limited = raw * min(1.0, ceiling / max(lum(raw), 1.0e-8));
+        let irradiance = limited / max(sample_px[j].albedo.rgb, vec3<f32>(0.02));
+        let now = max(lum(irradiance), 0.0);
+        let delta = now - old.x;
+        total += delta;
+        squares += delta * delta;
+        noise += max(old.y - old.x * old.x, 0.0);
+        previous += old.x + floor_l;
+        count += 1.0;
+    }
+    if (count < 6.0) { return EmitterResponse(1.0, 0.0); }
+    let scatter = max((squares * count - total * total) / (count - 1.0), 0.0);
+    let sigma = sqrt(max(scatter, noise));
+    // 用总和的标准误检验同向变化，单个离群点的比值至多约为 1。
+    // 与当前/过去两侧较亮者比较，升亮和降亮共用同一尺度。
+    let scale = previous + max(total, 0.0);
+    let change = abs(total) / scale;
+    let evidence = smoothstep(1.25, 2.75, abs(total) / max(sigma, 0.02 * scale));
+    let gain = 1.0 + clamp(total / previous, -0.5, 1.0) * evidence * smoothstep(0.035, 0.12, change);
+    return EmitterResponse(gain, evidence * smoothstep(0.10, 0.35, change));
+}
+
 // Diffuse temporal accumulation on the traced grid: the sample's irradiance (diffuse lighting / albedo) blended into
 // the previous traced grid's history at its reprojected position (motion vectors for moving objects), with its
 // moments (variance for the denoiser, firefly and change tests). Writes the denoiser input (fb, traced grid).
@@ -426,9 +482,16 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cv2 = max(hm.y / max(hm.x * hm.x, 1.0e-12) - 1.0, 0.0);
     let trust = 1.0 / (1.0 + cv2);
     var drifted = 1.0;
+    var emitter = EmitterResponse(1.0, 0.0);
     if (L.mode.z != 0u && !anim) {
         let allow = select(DRIFT_ALLOW, DRIFT_ALLOW_UP, drift > 0.0) * CHART_SD * trust * sqrt(cv2);
         drifted = 1.0 + DRIFT_GAIN * sign(drift) * max(abs(drift) - allow, 0.0) / max(trust, 0.5);
+        // 仅当中心的重投影能代表相邻像素时使用同一位移；其余交给原运动路径。
+        if ((L.mode.z & 2u) != 0u && near_tap >= 0 && t > 0.0 && speed < 0.5 && all(L.isz.xy == L.isz.zw)) {
+            emitter = emitter_response(vec2<i32>(gid.xy), around, n, t, prev_z);
+            // 两个估计都相对于同一历史，不能连乘。
+            if (emitter.gain != 1.0) { drifted = emitter.gain; }
+        }
         hd = vec4<f32>(hd.rgb * drifted, hd.w);
         hm = vec4<f32>(hm.x * drifted, hm.y * drifted * drifted, hm.z, hm.w);
     }
@@ -456,6 +519,7 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     // The response: only while the scene's lighting changes, and not on animated shading (a few frames already).
     var drop = 0.0;
     if (L.mode.z != 0u && !anim) { drop = chart_drop(max(max(abs(pooled.x), abs(pooled.y)), abs(pooled.z)), spread); }
+    drop = max(drop, emitter.drop);
     // (Schied et al. 2018, eq. 15: the blend weight is the plain one, moved towards 1 by the share of the history the
     // change takes.)
     let plain = 1.0 / max(min(hd.w + 1.0, cap), 1.0);

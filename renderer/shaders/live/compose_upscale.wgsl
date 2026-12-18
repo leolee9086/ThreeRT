@@ -276,7 +276,11 @@ fn track(@builtin(global_invocation_id) gid: vec3<u32>) {
     var changed = false;
     if (L.mode.z != 0u && f.n >= 2.0) {
         let jump = abs(now - f.last.x) / max(max(now, f.last.x), 1.0e-4 / exposure_scale());
-        changed = jump > LIGHT_CHANGE && jump > LIGHT_FLICKER * f.sd;
+        // An emitter in continuous motion changes the light by small, persistent steps.
+        // Keep the usual flicker test; a lower step threshold lets the existing local
+        // rectification follow such a ramp without unlocking a thin geometric feature.
+        let step_limit = select(LIGHT_CHANGE, 0.08, (L.mode.z & 2u) != 0u);
+        changed = jump > step_limit && jump > LIGHT_FLICKER * f.sd;
     }
     var sd = select(1.0, f.sd, f.n >= 1.0);
     if (f.n >= 2.0) {
