@@ -6,7 +6,7 @@ use super::*;
 
 /// 仅计算实际 WESL 生成模块中的静态调用路径；不展开循环，也不等同于驱动机器码。
 #[test]
-fn fixed_view_call_sites() {
+fn scene_independent_call_sites() {
     fn visit(block: &naga::Block, counts: &mut [u64], paths: u64) {
         use naga::Statement as S;
         for stmt in block.iter() {
@@ -62,9 +62,9 @@ fn base_kernel_device_only() {
     let eager = Gpu::new().unwrap();
     assert!(eager.base_kernel.initialized());
     drop(eager);
-    let gpu = pollster::block_on(Gpu::new_async_device_with_factory(
-        GpuOptions::from_env(), None, |_, _, _, _, _| {},
-    )).unwrap();
+    let gpu = Gpu::new_with(GpuOptions {
+        pipelines: PipelineMode::OnDemand, ..GpuOptions::from_env()
+    }).unwrap();
     assert!(!gpu.base_kernel.initialized());
     let maker = gpu.maker();
     let _resolve = gpu.cache_resolve_pipeline();
@@ -77,16 +77,16 @@ fn base_kernel_device_only() {
     assert_eq!(&maker.module(&kernel), gpu.base_kernel.get(&gpu.device, &gpu.source));
 }
 
-/// 不读取任何场景，直接计量设备固定入口的准备；由外部指定隔离缓存目录。
+/// 不读取场景，测量从设备选择到场景无关管线集就绪的总时长。
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "requires native hardware ray queries"]
-fn fixed_view_device_only() {
+fn scene_independent_device_only() {
     // 仅在隔离的测试子进程内调用驱动；超时时杀掉子进程，不杀其它测试或宿主。
     const CHILD: &str = "THREERT_DEVICE_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "gpu::tests::fixed_view_device_only", "--nocapture"])
+            .args(["--ignored", "--exact", "gpu::tests::scene_independent_device_only", "--nocapture"])
             .env(CHILD, "1").spawn().unwrap();
         let limit = std::time::Duration::from_secs(20);
         let start = Instant::now();
@@ -101,22 +101,22 @@ fn fixed_view_device_only() {
         }
     }
     let start = Instant::now();
-    let gpu = pollster::block_on(Gpu::new_async_device_with_factory(
-        GpuOptions::from_env(), None, |_, _, _, _, _| {},
+    let mut notified = false;
+    let gpu = pollster::block_on(Gpu::new_async_with_factory(
+        GpuOptions { pipelines: PipelineMode::SceneIndependent, ..GpuOptions::from_env() },
+        None, |g| {
+            assert!(!g.base_kernel.initialized() && g.scene_independent().is_none());
+            notified = true;
+            eprintln!("device_only adapter={} device_ms={}", g.adapter_info.name, start.elapsed().as_millis());
+        },
     )).unwrap();
-    assert!(!gpu.base_kernel.initialized());
-    eprintln!("device_only adapter={} device_ms={}", gpu.adapter_info.name, start.elapsed().as_millis());
-    let batch = gpu.pipeline_batch();
-    let before = Instant::now();
-    let gpu = gpu.into_fixed_view().unwrap();
-    let prepared = before.elapsed();
-    drop(batch);
-    let set = gpu.fixed_view().unwrap();
+    assert!(notified);
+    let set = gpu.scene_independent().unwrap();
     let _resolve = gpu.cache_resolve_pipeline();
-    assert!(!gpu.base_kernel.initialized(), "固定入口齐备后仍应跳过通用内核");
+    assert!(!gpu.base_kernel.initialized(), "场景无关管线集应跳过基础着色模块");
     assert!(gpu.fill.get().is_some() && gpu.weigh.get().is_some());
     assert!(gpu.pipelines.lock().unwrap().is_empty() && gpu.kernel_passes.lock().unwrap().is_empty());
-    eprintln!("device_only entries={} prepare_ms={} save_ms={}", set.passes.len()+1, prepared.as_millis(), (before.elapsed()-prepared).as_millis());
+    eprintln!("device_only entries={} total_ms={}", set.passes.len()+1, start.elapsed().as_millis());
     assert!(set.passes.contains_key("first_hit") && set.passes.contains_key("direct"));
 }
 
@@ -302,12 +302,12 @@ fn naga_valid(src: &str) {
 
 // 通过 Naga 实际解析的字段偏移检查 CPU 和两个遍历变体的尾部布局。
 #[test]
-fn fixed_view_runtime_bindings() {
+fn scene_independent_runtime_bindings() {
     let v = KernelVariant { runtime_view: true, native_tier: true, ..KernelVariant::new(true, Default::default(), F_INTERIOR) };
     let source = kernel_wgsl(&kernel_template(), &v);
     assert!(source.contains("P.execution.x") && source.contains("P.execution.y"));
     assert!(!source.contains("override OBJECT_STRIDE"));
-    // 固定设备支持遮罩三角形候选，但不接收程序 AABB。
+    // 场景无关管线集支持遮罩三角形候选，但不接收程序 AABB。
     assert!(!source.contains("rayQueryGenerateIntersection("));
     assert!(source.contains("rayQueryConfirmIntersection("));
     naga_valid(&source);

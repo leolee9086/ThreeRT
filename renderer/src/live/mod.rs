@@ -656,8 +656,8 @@ impl LiveCore {
 
     /// A live view of the engine's world; asset files resolve against `assets`.
     pub fn new(g: gpu::Gpu, world: &World, assets: &Path, presets: &Path, w: u32, h: u32) -> Result<LiveCore> {
-        // 固定设备已发布所有布局与后处理入口；这里只分配尺寸相关目标和绑定。
-        let passes = match g.fixed_view() {
+        // 场景无关管线集已发布所有布局与后处理入口；这里只分配尺寸相关目标和绑定。
+        let passes = match g.scene_independent() {
             Some(set) => std::sync::Arc::clone(&set.post),
             None => std::sync::Arc::new(Passes::new(&g)),
         };

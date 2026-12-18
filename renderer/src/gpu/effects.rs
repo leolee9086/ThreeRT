@@ -1052,7 +1052,7 @@ impl Gpu {
     /// leaves again.
     pub(super) fn skin_pass(&self, scene: &Scene, vertices: &wgpu::Buffer, tree: Option<(&wgpu::Buffer, &wgpu::Buffer)>) -> SkinGpu {
         let d = &self.device;
-        let pipeline = match self.fixed_view() {
+        let pipeline = match self.scene_independent() {
             Some(view) => view.skin.clone(),
             None => self.create_skin_pipeline(),
         };

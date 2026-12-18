@@ -80,25 +80,23 @@ impl PipelineTier {
     }
 }
 
-/// 设备发布完整光追入口集。没有 Scene 参数，也没有按缺失项编译的入口。
-pub(crate) struct FixedView {
+/// 场景无关管线集。只依赖设备能力，场景和输出尺寸在绘制时传入。
+pub(crate) struct SceneIndependentPipelines {
     skin: wgpu::ComputePipeline,
     pub(crate) post: std::sync::Arc<crate::live::Passes>,
     pub(crate) main: wgpu::ComputePipeline,
     pub(crate) passes: std::collections::HashMap<&'static str, wgpu::ComputePipeline>,
 }
 impl Gpu {
-    pub(crate) fn fixed_view(&self) -> Option<&FixedView> { self.fixed_view.as_ref() }
-    /// 只在设备启动任务中调用，成功后才发布给视口及无窗口执行器。
-    pub fn into_fixed_view(mut self) -> Result<Self> {
-        if !self.hwrt { return Err(anyhow!("固定视口需要硬件光线查询")); }
-        if self.fixed_view.is_some() { return Ok(self); }
-        let _batch = self.pipeline_batch();
+    pub(crate) fn scene_independent(&self) -> Option<&SceneIndependentPipelines> { self.scene_independent.as_ref() }
+    /// 构造期间准备一次，窗口和无头任务共用相同的入口集。
+    fn prepare_scene_independent(&mut self) -> Result<()> {
+        if !self.hwrt { return Err(anyhow!("场景无关管线集需要硬件光线查询")); }
         let v = KernelVariant { runtime_view: true, native_tier: self.is_native_tier(), subgroups: self.subgroups,
             merged: self.merged, whole_tables: self.whole_tables, guard: loop_guard_of(false),
             ..KernelVariant::new(true, self.switches, F_INTERIOR) };
-        let module = compiler::builtin_module(&self.device, &self.source, &v, "view-runtime");
-        // 固定设备任务按实测编译成本从重到轻取用。顺序只影响调度，不按场景裁剪入口。
+        let module = compiler::builtin_module(&self.device, &self.source, &v, "scene-independent");
+        // 按实测编译成本从重到轻取用。顺序只影响调度，所有场景使用相同的入口。
         let mut entries = vec!["main"];
         if !self.merged { entries.push("finish"); }
         entries.extend(["media_train", "direct", "guides", "surface_guides", "first_hit", "media_composite", "cache_resolve"]);
@@ -110,26 +108,26 @@ impl Gpu {
                 label: Some(entry), layout: Some(&self.pipeline_layout), module: &module, entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions { constants: &[("LIVE",1.0)], ..Default::default() }, cache,
             });
-            if std::env::var_os("THREERT_GPU_TIMING").is_some() { eprintln!("fixed_pipeline={entry} create_us={}", t.elapsed().as_micros()); }
+            if std::env::var_os("THREERT_GPU_TIMING").is_some() { eprintln!("scene_independent_pipeline={entry} create_us={}", t.elapsed().as_micros()); }
             (entry, pipeline)
         };
         // 用有界的线程池并行驱动编译，不拿设备目录锁，不阻塞窗口。
         use rayon::prelude::*;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
         let mut passes: std::collections::HashMap<_, _> = pool.install(|| entries.into_iter().par_bridge().map(make).collect());
-        let main = passes.remove("main").expect("fixed main");
+        let main = passes.remove("main").expect("scene-independent main");
         // 发光面与蒙皮可在任何编辑中出现；不能等第一个使用者触发编译。
         self.emitter_fill_pipeline();
         self.weigh_pipelines();
         let skin = self.create_skin_pipeline();
         // 后处理布局只依赖设备能力，不等首个场景，也不在视口重建时重新编译。
-        let post = std::sync::Arc::new(crate::live::Passes::new(&self));
-        self.fixed_view = Some(FixedView { main, passes, skin, post });
-        Ok(self)
+        let post = std::sync::Arc::new(crate::live::Passes::new(self));
+        self.scene_independent = Some(SceneIndependentPipelines { main, passes, skin, post });
+        Ok(())
     }
 }
 pub struct Gpu {
-    fixed_view: Option<FixedView>,
+    scene_independent: Option<SceneIndependentPipelines>,
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     /// GPU timestamp queries are available (used for adaptive samples per frame in the viewer).
@@ -163,7 +161,7 @@ pub struct Gpu {
     transfer_gate: std::sync::Arc<std::sync::Mutex<()>>,
     /// Kernel source (hardware or software traversal spliced in); scenes with material functions get their own module.
     source: std::sync::Arc<String>,
-    /// 固定视口与通用模块独立，通用绘制及后台预热共享此设备级实例。
+    /// 场景无关管线集与通用模块独立，通用绘制及后台预热共享此设备级实例。
     base_kernel: std::sync::Arc<compiler::BaseKernel>,
     /// The merged binding layout (merged.rs): a browser's, where a stage has eight storage buffers. Natively with
     /// THREERT_MERGED=1 (software traversal, the device held to eight too).
@@ -955,7 +953,7 @@ impl Gpu {
 
     /// `new_async`, with a host's own options instead of the environment's.
     pub async fn new_async_with(options: GpuOptions) -> Result<Gpu> {
-        Self::new_async_notifying(options, |_, _, _, _, _| {}).await
+        Self::new_async_with_factory(options, None, |_| {}).await
     }
 
     /// Notify a native host as soon as the final device is selected, before compiling the tracer.
@@ -965,29 +963,19 @@ impl Gpu {
         options: GpuOptions,
         ready: impl FnOnce(&wgpu::Instance, &wgpu::Adapter, &wgpu::Device, &wgpu::Queue, bool),
     ) -> Result<Gpu> {
-        Self::new_async_with_factory(options, None, ready).await
+        Self::new_async_with_factory(options, None, |g| {
+            ready(&g.instance, &g.adapter, &g.device, &g.queue, g.hwrt);
+        }).await
     }
 
     /// 允许宿主插件在最终适配器上扩充设备能力。只在设备初始化时调用，
-    /// 不更换实例、适配器或预览队列。插件拒绝时仍按原始描述创建设备。
+    /// 缓存与设备一起就绪，先通知预览，再按配置准备光追入口。
     pub async fn new_async_with_factory(
         options: GpuOptions,
         factory: Option<DeviceFactory>,
-        ready: impl FnOnce(&wgpu::Instance, &wgpu::Adapter, &wgpu::Device, &wgpu::Queue, bool),
+        ready: impl FnOnce(&Gpu),
     ) -> Result<Gpu> {
-        // 保留原通用构造契约：返回时基础内核已经过编译。
-        let gpu = Self::new_async_device_with_factory(options, factory, ready).await?;
-        gpu.base_kernel.get(&gpu.device, &gpu.source);
-        Ok(gpu)
-    }
-
-    /// 仅准备共享设备、布局及缓存。固定视口宿主随后调用 `into_fixed_view`，
-    /// 在发布渲染器之前一次备齐所有视口入口。纯光栅预览也可直接使用设备。
-    pub async fn new_async_device_with_factory(
-        options: GpuOptions,
-        factory: Option<DeviceFactory>,
-        ready: impl FnOnce(&wgpu::Instance, &wgpu::Adapter, &wgpu::Device, &wgpu::Queue, bool),
-    ) -> Result<Gpu> {
+        let mode = options.pipelines;
         let explicit = wgpu::Backends::from_env();
         let select = async |backends| {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -1115,7 +1103,6 @@ impl Gpu {
             Some(pair) => pair,
             None => adapter.request_device(&device_desc).await?,
         };
-        ready(&instance, &adapter, &device, &queue, hwrt);
         let pipeline_cache = cache_feature.and_then(|_| crate::pipeline_cache::PipelineCache::open(&device, options.pipeline_cache.as_ref()?, &adapter_info)).map(std::sync::Arc::new);
         let whole_tables = !merged && !options.table_views_on(merged, cfg!(target_os = "android"));
         let switches = options.kernel;
@@ -1155,14 +1142,23 @@ impl Gpu {
         } else {
             (None, None, None, None)
         };
-        Ok(Gpu {
-            fixed_view: None,
+        let mut gpu = Gpu {
+            scene_independent: None,
             #[cfg(dlss)]
             dlss_sdk,
             #[cfg(dlss)]
             dlss_rr,
             instance, adapter, timestamps, tier, subgroups, max_stage_storage_buffers, device, queue, adapter_info, whole_tables, switches, approx, approx_default: approx, pipeline_cache, transfer_gate: Default::default(), source: std::sync::Arc::new(src), base_kernel, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), warming: Default::default(), layout, live_layout, no_live, no_live_bufs, no_grid_view, grid_layout, fill: Default::default(), weigh: Default::default(), hwrt, pages: Default::default(), streams: Default::default(), tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl, tl_pipelines: Default::default(), kernel_passes: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(),
-        })
+        };
+        // 缓存初始化只有一处。最外层批次覆盖设备通知和本轮预热，异步宿主可持有嵌套批次。
+        let _batch = gpu.pipeline_batch();
+        ready(&gpu);
+        match mode {
+            PipelineMode::SceneSpecialized => { gpu.base_kernel.get(&gpu.device, &gpu.source); }
+            PipelineMode::SceneIndependent => gpu.prepare_scene_independent()?,
+            PipelineMode::OnDemand => {}
+        }
+        Ok(gpu)
     }
 
     /// Whether this device runs on `PipelineTier::Native` (unconstrained by the browser 8-storage-buffer baseline).
@@ -1181,6 +1177,11 @@ impl Gpu {
     /// Whether this device's kernel buffers have the loop guard's count (`guard_room`; always in the merged layout).
     pub fn guard_room(&self) -> bool {
         guard_room(self.hwrt)
+    }
+
+    /// 宿主自建管线与渲染器共用此设备的缓存；不要跨设备使用缓存句柄。
+    pub fn pipeline_cache(&self) -> Option<std::sync::Arc<crate::pipeline_cache::PipelineCache>> {
+        self.pipeline_cache.clone()
     }
 
     /// 对一次建场、预热或多管线编译合并持久化，不改变编译和提交顺序。
@@ -1358,7 +1359,7 @@ impl Gpu {
 
     /// The radiance cache's per-frame resolve (pathtrace.wgsl `cache_resolve`; kernel bind groups).
     pub fn cache_resolve_pipeline(&self) -> wgpu::ComputePipeline {
-        if let Some(set) = &self.fixed_view { return set.passes["cache_resolve"].clone(); }
+        if let Some(set) = &self.scene_independent { return set.passes["cache_resolve"].clone(); }
         let module = self.base_kernel.get(&self.device, &self.source);
         let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("cache resolve"),

@@ -3,10 +3,10 @@ use super::*;
 /// 画面右下角的同一块平墙：相机到墙的轴向距离为 5 m，与工作块中心无关。
 #[test]
 #[ignore = "requires native hardware ray queries"]
-fn fixed_view_tile_projection() {
+fn scene_independent_tile_projection() {
     let mut w = world();
     w.set_transform(10, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::splat(20.)).unwrap();
-    let g = gpu::Gpu::new().unwrap().into_fixed_view().unwrap();
+    let g = gpu::Gpu::new_with(gpu::GpuOptions { pipelines: gpu::PipelineMode::SceneIndependent, ..gpu::GpuOptions::from_env() }).unwrap();
     let mut live = LiveCore::new(g, &w, Path::new("."), &crate::default_presets_dir(), 128, 128).unwrap();
     live.path_film = true;
     for origin in [[384, 128], [320, 96]] {
@@ -32,7 +32,7 @@ fn fixed_view_tile_projection() {
 // 较粗的金属板反射相机背后的墙；直接读延迟队列，不能只从材质猜测分支覆盖。
 #[test]
 #[ignore = "requires native hardware ray queries"]
-fn fixed_view_reflection_finish() {
+fn scene_independent_reflection_finish() {
     let mut w = world();
     let mut metal = w.materials[&1].clone();
     metal.metalness = 1.0;
@@ -42,7 +42,7 @@ fn fixed_view_reflection_finish() {
     w.set_transform(10, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::splat(4.)).unwrap();
     w.set_object(78, "receiver".into(), None, Kind::Mesh { geometry: 2, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
     w.set_transform(78, Vec3::new(0., 0., 6.), glam::Quat::from_rotation_y(std::f32::consts::PI), Vec3::splat(12.)).unwrap();
-    let g = gpu::Gpu::new().unwrap().into_fixed_view().unwrap();
+    let g = gpu::Gpu::new_with(gpu::GpuOptions { pipelines: gpu::PipelineMode::SceneIndependent, ..gpu::GpuOptions::from_env() }).unwrap();
     let mut live = LiveCore::new(g, &w, Path::new("."), &crate::default_presets_dir(), 640, 360).unwrap();
     picture(&mut live, 32);
     for i in 0..7 {
@@ -1240,7 +1240,7 @@ fn interior_entry_survives_coalesced_edits() {
 
 #[test]
 #[ignore = "requires native hardware ray queries"]
-fn fixed_view_interior_edit_recovery() {
+fn scene_independent_interior_edit_recovery() {
     // 两次独立设备从相同帧号启动，重放相同几何修复和提交节奏。
     // 对照也提交清透材质，让历史失效次数相同；只改变中间两段的介质系数。
     let control = interior_sequence(false);
@@ -1253,9 +1253,9 @@ fn fixed_view_interior_edit_recovery() {
 }
 
 fn interior_sequence(edit: bool) -> (Vec<u8>, Vec<u8>) {
-    let g = gpu::Gpu::new().unwrap().into_fixed_view().unwrap();
-    let main = g.fixed_view().unwrap().main.clone();
-    let passes = g.fixed_view().unwrap().passes.clone();
+    let g = gpu::Gpu::new_with(gpu::GpuOptions { pipelines: gpu::PipelineMode::SceneIndependent, ..gpu::GpuOptions::from_env() }).unwrap();
+    let main = g.scene_independent().unwrap().main.clone();
+    let passes = g.scene_independent().unwrap().passes.clone();
     let mut w = screen_world();
     let slab = super::pipeline_radiance::box_geom(0.9, 0.9, 0.2);
     w.set_geometry(77, slab.clone()).unwrap();
@@ -1297,8 +1297,8 @@ fn interior_sequence(edit: bool) -> (Vec<u8>, Vec<u8>) {
         let delta = apart(&last, &img);
         let baseline = apart(&initial, &img);
         eprintln!("fixed_edit {medium:?} rebuilt={rebuilt} delta={delta} initial_delta={baseline}");
-        assert_eq!(main, live.g.fixed_view().unwrap().main);
-        assert_eq!(passes, live.g.fixed_view().unwrap().passes);
+        assert_eq!(main, live.g.scene_independent().unwrap().main);
+        assert_eq!(passes, live.g.scene_independent().unwrap().passes);
         if edit { assert!(delta > 0.5); }
         if edit && medium == clear { assert!(baseline < 0.5); }
         last = img;
@@ -1306,12 +1306,12 @@ fn interior_sequence(edit: bool) -> (Vec<u8>, Vec<u8>) {
     (short, last)
 }
 
-// 将同一受光场景用于固定设备验收。不能跳过设备初始化错误或用缓存命中代替句柄身份。
+// 将同一受光场景用于场景无关管线集验收。不能跳过设备初始化错误或用缓存命中代替句柄身份。
 #[test]
 #[ignore = "requires native hardware ray queries"]
-fn fixed_view_glass_edits_reuse_pipelines() {
-    let g = gpu::Gpu::new().unwrap().into_fixed_view().unwrap();
-    let set = g.fixed_view().unwrap();
+fn scene_independent_glass_edits_reuse_pipelines() {
+    let g = gpu::Gpu::new_with(gpu::GpuOptions { pipelines: gpu::PipelineMode::SceneIndependent, ..gpu::GpuOptions::from_env() }).unwrap();
+    let set = g.scene_independent().unwrap();
     let main = set.main.clone();
     let passes = set.passes.clone();
     let post = set.post.clone();
@@ -1328,7 +1328,7 @@ fn fixed_view_glass_edits_reuse_pipelines() {
         assert_eq!(screen.cast_shadow, !glass);
         forget(&mut live);
         let img = picture(&mut live, 64);
-        let set = live.g.fixed_view().unwrap();
+        let set = live.g.scene_independent().unwrap();
         assert_eq!(main, set.main);
         assert_eq!(passes, set.passes);
         assert!(std::sync::Arc::ptr_eq(&post, &live.passes));
@@ -1343,7 +1343,7 @@ fn fixed_view_glass_edits_reuse_pipelines() {
         let rebuilt = live.commit(world).unwrap();
         forget(&mut live);
         let img = picture(&mut live, 64);
-        let set = live.g.fixed_view().unwrap();
+        let set = live.g.scene_independent().unwrap();
         assert_eq!(main, set.main);
         assert_eq!(passes, set.passes);
         assert!(std::sync::Arc::ptr_eq(&post, &live.passes));
@@ -1386,7 +1386,7 @@ fn fixed_view_glass_edits_reuse_pipelines() {
     for (next, restored) in [(world(), false), (screen_world(), true)] {
         live.open(&next, Path::new(".")).unwrap();
         let img = picture(&mut live, 64);
-        let set = live.g.fixed_view().unwrap();
+        let set = live.g.scene_independent().unwrap();
         assert_eq!(main, set.main);
         assert_eq!(passes, set.passes);
         assert!(std::sync::Arc::ptr_eq(&post, &live.passes));

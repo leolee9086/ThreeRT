@@ -295,11 +295,24 @@ pub(super) fn guard_room(hwrt: bool) -> bool {
     loop_guard_of(!hwrt).is_some()
 }
 
+/// 只指定设备初始化时要准备的管线。场景、相机和输出尺寸均在设备就绪之后提供。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PipelineMode {
+    /// ThreeRT 通用宿主，准备基础着色模块，允许场景函数特化。
+    #[default]
+    SceneSpecialized,
+    /// 场景无关管线集，所有光追入口按设备特性一次准备，材质标志由运行时参数提供。
+    SceneIndependent,
+    /// 纯光栅或其他宿主计算任务，跳过光追着色模块预热。
+    OnDemand,
+}
+
 /// What a host decides about a device before it is opened (`Gpu::new_with`). `Gpu::new` takes it from the environment
 /// (`from_env`), where every platform but Android gets `default()`: the device, its layout and its kernels as they
 /// are without any of this. What a phone's GPU needed and why: docs/RUNTIME.md "Android (Adreno)".
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpuOptions {
+    pub pipelines: PipelineMode,
     /// The seven tables the kernel reads at every hit or light (materials, lights, emitters, texture rects, objects,
     /// instances, media) as views of their sections, each a binding of its own (merged.rs `TABLE_VIEWS`), or read from
     /// the tables' buffer whole by the offsets in the parameters, as the merged layout reads them. None: views, but on
@@ -327,6 +340,7 @@ impl GpuOptions {
     /// `from_env`, of these variables on this platform.
     pub(super) fn from_vars(var: &dyn Fn(&str) -> Option<String>, android: bool) -> GpuOptions {
         GpuOptions {
+            pipelines: PipelineMode::default(),
             table_views: var("THREERT_TABLE_VIEWS").map(|v| v == "1"),
             pipeline_cache: var("THREERT_PIPELINE_CACHE").filter(|d| !d.is_empty()).map(std::path::PathBuf::from),
             kernel: KernelSwitches::from_vars(var, android),
@@ -416,7 +430,7 @@ pub(super) fn builtin_module(device: &wgpu::Device, source: &str, variant: &Kern
     module
 }
 
-/// 每台设备一份通用内核。固定视口拥有完整的独立入口集，只有真正使用
+/// 每台设备一份通用内核。场景无关管线集拥有完整的独立入口集，只有真正使用
 /// 通用管线时才需要此模块。保存创建设备时的布局与循环保护设置。
 pub(super) struct BaseKernel {
     variant: KernelVariant,
