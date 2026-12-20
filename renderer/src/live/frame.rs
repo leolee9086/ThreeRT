@@ -524,6 +524,9 @@ impl LiveCore {
                 p.ltile2 = [self.prev_isz.0, self.prev_isz.1, 0, 0];
                 p.lt_cam = [prev_cu.pos, prev_cu.fwd, prev_cu.right, prev_cu.up];
             }
+            // lt_cam 的 right/up.w 不参与基向量运算，随上一帧相机携带实际像素内位置。
+            p.lt_cam[2][3] = self.targets.reservoir_jitter[0];
+            p.lt_cam[3][3] = self.targets.reservoir_jitter[1];
             // Software traversal's units as edits left them: the top tree's root and how many it holds (trace_units.wgsl).
             // (The output's pixels: where its guides start in the direct light's buffer, pathtrace.wgsl `guide_at`.)
             p.ltile2[2] = w * h;
@@ -1230,6 +1233,7 @@ impl LiveCore {
         self.prev_cam = cam;
         self.shown_spp = spp.max(1);
         self.prev_isz = (iw, ih);
+        self.targets.reservoir_jitter = [jitter.0, jitter.1];
         self.prev_decoupled = decoupled;
         self.lreuse_fresh = !ran_lreuse;
         self.emitter_motion = false;

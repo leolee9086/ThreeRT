@@ -144,6 +144,8 @@ impl Passes {
 /// the passes' own, the output), the radiance cache, the passes' parameters and tone-map table, and the bind groups
 /// over them. A scene reload leaves them; another size makes the ones that follow it again (`resize`).
 pub struct Targets {
+    /// 储备池记录的是当时抖动射线上的距离，反投影时必须配对同一采样点。
+    pub(super) reservoir_jitter: [f32; 2],
     pub(super) params: wgpu::Buffer,
     /// The trace's samples, a `Pixel` a pixel (`gpu::Uploaded::accum` is a handle of it, for the scene's bind group).
     pub(super) accum: wgpu::Buffer,
@@ -219,6 +221,7 @@ impl Targets {
         );
         let (bufs, out) = Self::own(d, w, h);
         let mut t = Targets {
+            reservoir_jitter: [0.5; 2],
             params: d.create_buffer(&wgpu::BufferDescriptor { label: Some("live params"), size: std::mem::size_of::<LiveParams>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
             accum: g.accum_buffer(w, h),
             bufs,

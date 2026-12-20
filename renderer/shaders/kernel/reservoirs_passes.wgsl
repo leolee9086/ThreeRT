@@ -167,7 +167,7 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (dot(cand_n, s.n) < 0.92) { continue; }
                     let prm = pair_unpack(pv2.z, 12u);
                     if (abs(prm.x - s.roughness) > 0.12) { continue; }
-                    let pndc = film_ndc(vec2<f32>(tc), vec2<f32>(0.5), P.ltile2.xy);
+                    let pndc = film_ndc(vec2<f32>(tc), vec2<f32>(P.lt_cam[2].w, P.lt_cam[3].w), P.ltile2.xy);
                     let pdir = normalize(P.lt_cam[1].xyz + P.lt_cam[2].xyz * (pndc.x * P.lt_cam[0].w * P.lt_cam[1].w) + P.lt_cam[3].xyz * (pndc.y * P.lt_cam[0].w));
                     let cand_p = P.lt_cam[0].xyz + pdir * pv2.x;
                     if (abs(dot(s.n, cand_p - p_prev)) > 0.04 * ref_dist + 0.02 || abs(pv2.x - ref_dist) > 0.08 * ref_dist + 0.04) { continue; }
@@ -795,6 +795,7 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         let prev_bank = 1u - curr_bank;
         let same_cam = adapt_ind && !mv_moving && P.ltile2.x == w && P.ltile2.y == h
             && abs(P.jitter.x - 0.5) < 1e-4 && abs(P.jitter.y - 0.5) < 1e-4
+            && abs(P.lt_cam[2].w - 0.5) < 1e-4 && abs(P.lt_cam[3].w - 0.5) < 1e-4
             && dot(P.cam_pos.xyz - P.lt_cam[0].xyz, P.cam_pos.xyz - P.lt_cam[0].xyz) < 1e-8
             && dot(P.cam_fwd.xyz - P.lt_cam[1].xyz, P.cam_fwd.xyz - P.lt_cam[1].xyz) < 1e-8
             && abs(P.cam_pos.w - P.lt_cam[0].w) < 1e-6;
@@ -899,7 +900,9 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                         let pn = dir_unpack(pv2.y);
                         if (dot(pn, n1) < 0.92) { continue; }
                         if (abs(pv2.z - fdiff_lum) > 0.25 * max(pv2.z, fdiff_lum) + 0.05) { continue; }
-                        let pdir = ireuse_cam_dir(tc, 0.5, 0.5, P.ltile2.xy, P.lt_cam[0].w, P.lt_cam[1].w, P.lt_cam[1].xyz, P.lt_cam[2].xyz, P.lt_cam[3].xyz);
+                        // 复用的是上帧实际命中点，不能把抖动射线的距离套在像素中心射线上。
+                        // 微小偏差也会在近距离多次重连的立体角雅可比中累乘。
+                        let pdir = ireuse_cam_dir(tc, P.lt_cam[2].w, P.lt_cam[3].w, P.ltile2.xy, P.lt_cam[0].w, P.lt_cam[1].w, P.lt_cam[1].xyz, P.lt_cam[2].xyz, P.lt_cam[3].xyz);
                         let pp = P.lt_cam[0].xyz + pdir * pv2.x;
                         if (abs(dot(n1, pp - p_prev)) > 0.04 * ref_dist + 0.02 || abs(pv2.x - ref_dist) > 0.08 * ref_dist + 0.04) { continue; }
                         let cp = min(max(pv2.w, 0.0), t_cap);
