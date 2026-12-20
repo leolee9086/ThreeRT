@@ -160,7 +160,7 @@ struct Params {
     aperture: array<vec4<f32>, 3>,
     film_window: vec4<u32>, // pixel origin and full film dimensions, zero outside tiled capture
     camera_clip: vec4<f32>, // x：相机前向近面距离，只限制首段，不影响阴影和反弹
-    execution: vec4<u32>, // 运行时材质和实例能力、近似设置，均不改变管线身份。
+    execution: vec4<u32>, // x: features, y: approximations, z: fixed sensor reconstruction, w: reserved
     interior_contact: vec4<u32>, // 启用模式、位图相对词偏移、实例数、预检建议
 };
 

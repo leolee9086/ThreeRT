@@ -78,6 +78,15 @@ pub(crate) use targets::{Passes, Targets};
 pub use session::{parse_cmd, parse_launch, parse_opts, run, save_bgra};
 pub use frame_gen::FrameGenerationStatus;
 
+/// 只约定重建后的时域响应，不改变积分参数，也与显示或保存目的地无关。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SensorHistory {
+    /// 供实时动画、诊断和自行管理历史的下游增强器使用。
+    Responsive,
+    /// 原生固定画幅连续取景时，允许重建后的线性传感器继续收敛。
+    Progressive,
+}
+
 /// 最终提交前的场景数据。绑定保留原始偏移和长度，不能跨尺寸变化缓存。
 pub struct SceneFrame<'a> {
     pub display: &'a wgpu::Buffer,
@@ -1683,6 +1692,8 @@ mod timer_tests {
 
 #[cfg(test)]
 mod inplace_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod sensor_tests;
 
 #[cfg(test)]
 mod instanced_tests {

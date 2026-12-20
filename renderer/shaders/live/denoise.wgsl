@@ -370,21 +370,27 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             // read 0.46 of the offline radiance; Bistro / Zero Day ΔE rose from 64 to 256 frames). From HIST_CENTRE
             // frames on, the history is fetched where this pixel's centre was (moved by the sample's motion).
             let osz = vec2<f32>(f32(L.size.x), f32(L.size.y));
+            let still = !camera_moves() && !(mv.w > 0.5 && t > 0.0) && all(ps == vec2<i32>(L.isz.xy));
+            // 固定相机的重投影是恒等。不要让近景的世界坐标舍入、窗口原点或行跨度改变历史权重。
+            let grid = vec2<f32>(gid.xy);
             var tc = (pp.xy + 0.5) * vec2<f32>(ps) / osz - 0.5;
             let centre = (vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5) * osz / vec2<f32>(L.isz.xy) - 0.5;
-            let tcc = (centre + pp.xy - (sp - 0.5) + 0.5) * vec2<f32>(ps) / osz - 0.5;
+            let tcc = select((centre + pp.xy - (sp - 0.5) + 0.5) * vec2<f32>(ps) / osz - 0.5, grid, still);
             let jc = clamp(vec2<i32>(round(tcc)), vec2<i32>(0), ps - 1);
             // Holding still the centre lands on one history pixel exactly, whose stored normal is another jittered
             // sample's: on normal-mapped stones and facade detail it often missed 0.8 and the history restarted
             // (Bistro's street and facades at 256 frames held 8-30). The centre fetch takes 0.5 (depth unchanged).
             let centred = diffuse_hist[last_half(u32(jc.y * ps.x + jc.x))].w >= HIST_CENTRE;
             if (centred) { tc = tcc; }
-            // (Nothing moved and the grid is the same one: exactly none, not the reprojection's rounding.)
-            if (camera_moves() || (mv.w > 0.5 && t > 0.0) || any(ps != vec2<i32>(L.isz.xy))) { speed = length(tcc - vec2<f32>(f32(gid.x), f32(gid.y))); }
-            around = vec2<i32>(round(tc));
-            let x0 = i32(floor(tc.x));
-            let y0 = i32(floor(tc.y));
-            let f = tc - floor(tc);
+            if (!still) { speed = length(tcc - grid); }
+            // Static history weights depend on jitter alone, never the size of
+            // an integer pixel coordinate (or which power of two it straddles).
+            let rel = select(L.jit.xy - 0.5, vec2<f32>(0.0), centred);
+            let base = select(vec2<i32>(floor(tc)), vec2<i32>(gid.xy) + vec2<i32>(floor(rel)), still);
+            around = select(vec2<i32>(round(tc)), vec2<i32>(gid.xy) + vec2<i32>(round(rel)), still);
+            let x0 = base.x;
+            let y0 = base.y;
+            let f = select(fract(tc), fract(rel), still);
             var wsum = 0.0;
             var most = 0.0;
             for (var k = 0; k < 4; k++) {
@@ -499,7 +505,7 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     var m1 = hm.x;
     var m2 = hm.y;
     let sd = sqrt(max(m2 - m1 * m1, 0.0));
-    if (hd.w >= 4.0 && hd.w < FIREFLY_FRAMES) {
+    if (L.lt.z == 0u && hd.w >= 4.0 && hd.w < FIREFLY_FRAMES) {
         // Firefly, while the history is young (after a disocclusion or a lighting change): a sample moves the pixel by
         // (l - mean) / frames; cut only what would show as a sparkle (more than half the mean above it). Not from
         // FIREFLY_FRAMES on: histories are capped while the view moves or the lighting changes, so a cut tied to the frame count
@@ -526,7 +532,7 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let a = plain + drop * (1.0 - plain);
     let count = 1.0 / a;
     // (z: the drift's factor this frame, for `stemporal`, which then puts its own chart there.)
-    let mom = vec4<f32>(mix(m1, l, a), mix(m2, l * l, a), drifted, 1.0);
+    let mom = vec4<f32>(mix(m1, l, a), mix(m2, l * l, a), drifted, 1.0e-30);
     let d = mix(hd.rgb, irr, a);
     diffuse_hist[this_half(q)] = vec4<f32>(d, count);
     diffuse_mom[this_half(q)] = mom;
@@ -716,7 +722,7 @@ fn spec_tap(tx: i32, ty: i32, pz: f32, n: vec3<f32>, t: f32, rough: f32, virt: b
 
 fn spec_history(pp: vec3<f32>, n: vec3<f32>, t: f32, rough: f32, virt: bool) -> vec4<f32> {
     let ps = vec2<i32>(L.isz.zw);
-    let tc = (pp.xy + 0.5) * vec2<f32>(ps) / vec2<f32>(f32(L.size.x), f32(L.size.y)) - 0.5;
+    let tc = select((pp.xy + 0.5) * vec2<f32>(ps) / vec2<f32>(L.size.xy) - 0.5, pp.xy, all(L.isz.zw == L.size.xy));
     let x0 = i32(floor(tc.x));
     let y0 = i32(floor(tc.y));
     let f = tc - floor(tc);
@@ -824,6 +830,22 @@ fn spec_chart_pack(level: f32, e: f32, rms: f32, dither: f32) -> f32 {
     return f32(a | (b << 8u) | (c << 16u));
 }
 
+// 固定传感器上跟踪镜面亮度的时间方差。这个估计只控制空间重建，不能
+// 改写 spec_hist 的 RGB 或帧龄，否则孤立亮斑会在反馈中被反复削弱。
+fn static_specular(q: u32, h: vec4<f32>, sample_y: f32, y: f32, a: f32) -> vec2<f32> {
+    // 加权 Welford 递推。只有固定网格的有效本像素历史与二阶矩对齐。
+    let frames = 1.0 / a;
+    if (h.w <= 0.0 || frames <= 1.0) { return vec2<f32>(0.0, frames); }
+    let delta = sample_y - lum(h.rgb);
+    let variance = (1.0 - a) * (diffuse_mom[last_half(q)].w + a * delta * delta);
+    // 用均值方差的倒相对误差平方估计滤波置信度。一个罕见的强路径
+    // 不应因为帧龄长而被当成精确观测；反复出现的亮度会恢复正常权重。
+    let uncertainty = variance / (frames - 1.0);
+    var confidence = frames;
+    if (uncertainty > 0.0) { confidence = clamp(y * y / uncertainty, 1.0, frames); }
+    return vec2<f32>(variance, confidence);
+}
+
 // Specular temporal accumulation on the traced grid: this frame's specular sample (with the resolved reflection,
 // `refl`) blended into its history. Writes `spec_hist` (rgb, frames), the specular filter's input (`spec_store(0u, ..)`),
 // the specular chart's state (`diffuse_mom`.z of this frame's half, which `dtemporal` has written by then) and the
@@ -922,10 +944,11 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (L.size.w == 0u && ps.x > 0) {
         let object_moves = mv.w > 0.5 && t > 0.0;
         let moved = select(vec3<f32>(0.0), mv.xyz, object_moves);
-        let pps = prev_pixel(p + moved);
+        let in_motion = camera_moves() || object_moves || any(ps != vec2<i32>(L.isz.xy));
+        let projected = prev_pixel(p + moved);
+        let pps = vec3<f32>(select(vec2<f32>(gid.xy), projected.xy, in_motion), projected.z);
         if (pps.z > 0.0) {
             let k = vec2<f32>(ps) / vec2<f32>(f32(L.size.x), f32(L.size.y));
-            let in_motion = camera_moves() || object_moves || any(ps != vec2<i32>(L.isz.xy));
             if (in_motion) { speed = length((pps.xy - (sp - 0.5)) * k); }
             h = spec_history(pps, n, t, rough, false);
             // The reflection's hit distance: this sample's ray's, or the resolved one (`refl`) on a near mirror and
@@ -1075,12 +1098,17 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (rough < NEAR_MIRROR || !(keep_dist > 0.0 && keep_dist < 1.0e3)) { keep_dist = refl_res[q].w; }
     refl_res[q].w = select(0.0, keep_dist, keep_dist > 0.0 && keep_dist < 1.0e3);
     spec_hist[this_half(q)] = vec4<f32>(s_out, count_s);
-    spec_store(0u, q, vec4<f32>(s_out, count_s));
+    var estimate = vec2<f32>(0.0, count_s);
+    if (L.lt.z != 0u && !anim && mv.w <= 0.5 && t > 0.0) {
+        estimate = static_specular(q, h, lum(cur), lum(s_out), a);
+    }
+    spec_store(0u, q, vec4<f32>(s_out, estimate.y));
     var state = 0.0;
     if (t > 0.0) {
         state = spec_chart_pack(mix(mix(chart.x, share, chart_level_weight(count_chart)), 1.0 / (2.0 + CHART_CHANNEL), risen), mix(chart.y, res, CHART_A), sqrt(mix(chart.z, res * res, CHART_A)), chart_dither(q).x);
     }
     diffuse_mom[this_half(q)].z = state;
+    diffuse_mom[this_half(q)].w = max(estimate.x, 1.0e-30);
     // `moves`: a moving object's surface that crossed a traced sample this frame. One that moved less (a leaf in the
     // wind, a walker far away) has not left its place among the nine: what it shows and hides is the jitter's, as at
     // a still edge, and the rules for what a moving object uncovers made every such edge start again each frame.

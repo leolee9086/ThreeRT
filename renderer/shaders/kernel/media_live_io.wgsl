@@ -964,7 +964,10 @@ fn surf_load(pix: u32) -> Lit {
 }
 
 fn resolve_bound() -> bool { return LIVE && refl_len() >= 2u * P.size.x * P.size.y; }
-fn resolve_on() -> bool { return resolve_bound() && P.motion.y == 0.0; }
+// 固定像素上保留本次路径的镜面份额，交给时空重建。邻域射线比值估计
+// 对窄高光有偏，跨帧平均无法挽回；移动、低分辨率和增强路径保持原规则。
+// 即时和延迟缓存的镜面分流必须共用这一个判据。
+fn resolve_on() -> bool { return resolve_bound() && P.motion.y == 0.0 && P.execution.z == 0u; }
 
 // Density of l under the base specular lobe alone (VNDF sampling).
 fn pdf_spec(s: Surface, lb: Lobes, v: vec3<f32>, l: vec3<f32>) -> f32 {

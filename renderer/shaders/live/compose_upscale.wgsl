@@ -470,6 +470,9 @@ fn carry(p: u32) -> Carried {
     let ps = vec2<f32>(L.isz.zw);
     let v = up_state[last_half(p)];
     let lz = unpack2x16float(v.z);
+    if (!camera_moves() && all(L.isz.xy == L.isz.zw)) {
+        return Carried(lz.x, lz.y, lz.y, vec2<f32>(f32(p % L.isz.z), f32(p / L.isz.z)) + unpack2x16float(v.w), true);
+    }
     let was = (vec2<f32>(f32(p % L.isz.z), f32(p / L.isz.z)) + unpack2x16float(v.w)) * vec2<f32>(f32(L.size.x), f32(L.size.y)) / ps;
     let c = cur_pixel(view_point(L.prev, was, lz.y));
     return Carried(lz.x, lz.y, select(0.0, c.z, lz.y > 0.0), (c.xy + 0.5) * vec2<f32>(f32(L.isz.x), f32(L.isz.y)) / vec2<f32>(f32(L.size.x), f32(L.size.y)), c.z > 0.0);
@@ -503,6 +506,7 @@ fn lock_carry(@builtin(global_invocation_id) gid: vec3<u32>) {
 // The motion of the lock at traced sample j (`Lock`) by its own depth: from where its point was the previous frame
 // to where it is (output pixels, as `compose`'s).
 fn lock_vel(j: u32) -> vec2<f32> {
+    if (!camera_moves() && all(L.isz.xy == L.isz.zw)) { return vec2<f32>(0.0); }
     let v = up_state[this_half(j)];
     let up = vec2<f32>(f32(L.size.x), f32(L.size.y)) / vec2<f32>(f32(L.isz.x), f32(L.isz.y));
     let e = (vec2<f32>(f32(j % L.isz.x), f32(j / L.isz.x)) + unpack2x16float(v.w)) * up;
@@ -796,8 +800,13 @@ fn upscale(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ih = i32(L.isz.y);
     let up = vec2<f32>(f32(w), f32(h)) / vec2<f32>(f32(iw), f32(ih)); // output pixels a traced pixel
     // In traced-sample units: sample (qx, qy) sits at (qx, qy), this pixel's centre at rc.
-    let rc = vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) / up - L.jit.xy;
-    let bc = clamp(vec2<i32>(round(rc)), vec2<i32>(0), vec2<i32>(iw - 1, ih - 1));
+    // 相同采样网格上，权重只取决于整数相对距离和本帧抖动。先把它加到
+    // 数千像素的坐标再减去工作窗原点，会因浮点尾数不同产生分块依赖。
+    let native_grid = all(L.size.xy == L.isz.xy);
+    let origin = vec2<f32>(L.film.xy);
+    let delta = vec2<f32>(0.5) - L.jit.xy;
+    let rc = (vec2<f32>(gid.xy) + 0.5) / up - L.jit.xy;
+    let bc = clamp(select(vec2<i32>(round(rc)), vec2<i32>(gid.xy) + vec2<i32>(round(delta)), native_grid), vec2<i32>(0), vec2<i32>(iw - 1, ih - 1));
     var sum = vec3<f32>(0.0);
     var wsum = 0.0;
     var xlo = vec3<f32>(1.0e30);
@@ -811,7 +820,8 @@ fn upscale(@builtin(global_invocation_id) gid: vec3<u32>) {
         let qx = bc.x + k % 3 - 1;
         let qy = bc.y + k / 3 - 1;
         if (qx < 0 || qy < 0 || qx >= iw || qy >= ih) { continue; }
-        let d = (vec2<f32>(f32(qx), f32(qy)) - rc) * up;
+        let distance_px = vec2<f32>(vec2<i32>(qx, qy) - vec2<i32>(gid.xy));
+        let d = select((vec2<f32>(f32(qx), f32(qy)) - rc) * up, distance_px - delta, native_grid);
         let wt = exp(-UP_SHARP * dot(d, d));
         let c = fb[u32(qy * iw + qx)].rgb;
         sum += c * wt;
@@ -819,7 +829,7 @@ fn upscale(@builtin(global_invocation_id) gid: vec3<u32>) {
         xlo = min(xlo, c);
         xhi = max(xhi, c);
         let j = u32(qy * iw + qx);
-        let at = (vec2<f32>(f32(qx), f32(qy)) + unpack2x16float(up_state[this_half(j)].w)) * up;
+        let at = ((vec2<f32>(f32(qx), f32(qy)) + origin) + unpack2x16float(up_state[this_half(j)].w)) * up - origin;
         lock = max(lock, locked(j) * clamp(LOCK_REACH + 0.5 - length(at - centre), 0.0, 1.0));
         // (A sample whose light changed lately, `track`, near enough to count: fully the frame it changed, less as its
         // flicker's count grows back to LIGHT_SETTLE.)
@@ -830,8 +840,8 @@ fn upscale(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cur = select(fb[u32(bc.y * iw + bc.x)].rgb, sum / wsum, wsum > 1e-9);
     let conf = min(wsum, 1.0);
     // `reject`'s verdict, bilinear over the four traced pixels around; the motion `judge` chose at the nearest.
-    let f0 = vec2<i32>(floor(rc));
-    let ft = rc - floor(rc);
+    let f0 = select(vec2<i32>(floor(rc)), vec2<i32>(gid.xy) + vec2<i32>(floor(delta)), native_grid);
+    let ft = select(fract(rc), fract(delta), native_grid);
     var verdict = vec4<f32>(0.0);
     var vsum = 0.0;
     var gone_near = false;
@@ -868,8 +878,17 @@ fn upscale(@builtin(global_invocation_id) gid: vec3<u32>) {
     // the clamp would cut. The orbit of Thames at 9 pixels a frame against offline (detail / trail px): neither
     // 0.48 / 49, the clamp 0.45 / 36, 4 samples 0.57 / 37, both 0.53 / 31.
     let moving = clamp(length(vel) / UP_SPEED, 0.0, 1.0);
-    let kept = hist.w * (1.0 - verdict.w);
-    if (kept > 0.0) {
+    // 固定传感器上抖动只改变亚像素采样点，不是物体消失。每帧 fb 已经过分量重建和
+    // 直射/发光合成。原生像素内用自身的 box 足迹，不把相邻像素的灯光铺到暗边。
+    // w > UP_SAMPLES 标识连续静止的帧龄，而非路径样本数；运动历史不参与静态平均。
+    let stationary = native_grid && L.lt.z != 0u && L.mode.z == 0u && sample_vel[i].w == 0.0 && all(vel == vec2<f32>(0.0));
+    let kept = min(hist.w, UP_SAMPLES) * (1.0 - verdict.w);
+    if (stationary) {
+        let n = min(max(hist.w - UP_SAMPLES, 0.0) + 1.0, max(L.misc.y, 1.0));
+        // 当前帧权重与帧序号成正比：早期缓存和导向尚未稳定，不能给首帧长期等权。
+        outc = mix(hist.rgb, fb[i].rgb, 2.0 / (n + 1.0));
+        count = UP_SAMPLES + n;
+    } else if (kept > 0.0) {
         var hc = max(hist.rgb + verdict.xyz, vec3<f32>(0.0));
         // (And where the light changed among the samples around: the history is of the light before.)
         hc = mix(hc, clamp(hc, xlo, xhi), max(moving, shaded) * (1.0 - lock));
@@ -1059,7 +1078,7 @@ fn gupscale(@builtin(global_invocation_id) gid: vec3<u32>) {
     let conf = mix(G_REST * exp(-UP_SHARP * dot(dj, dj)), G_MOVING, moving);
     var outc = cur;
     var count = conf;
-    let kept = hist.w * (1.0 - verdict.w);
+    let kept = min(hist.w, UP_SAMPLES) * (1.0 - verdict.w);
     if (kept > 0.0) {
         var hc = max(hist.rgb + verdict.xyz, vec3<f32>(0.0));
         // (Not at a thin thing: the one no guide saw this frame is still there.)

@@ -302,7 +302,26 @@ impl LiveCore {
     pub fn render_with_inputs(
         &mut self,
         spp: u32,
+        mid_present: Option<&mut dyn FnMut(&gpu::Gpu)>,
+        extra: impl FnOnce(&mut wgpu::CommandEncoder, SceneFrame<'_>),
+    ) {
+        self.render_frame(spp, mid_present, SensorHistory::Responsive, extra);
+    }
+
+    /// 在同一条帧管线上推进一帧，包含交互、整幅和分页传感器。
+    pub fn render_sensor(
+        &mut self,
+        history: SensorHistory,
+        extra: impl FnOnce(&mut wgpu::CommandEncoder, SceneFrame<'_>),
+    ) {
+        self.render_frame(1, None, history, extra);
+    }
+
+    fn render_frame(
+        &mut self,
+        spp: u32,
         mut mid_present: Option<&mut dyn FnMut(&gpu::Gpu)>,
+        history: SensorHistory,
         extra: impl FnOnce(&mut wgpu::CommandEncoder, SceneFrame<'_>),
     ) {
         // A dynamic sky's bake that finished since the last frame (time of day).
@@ -375,6 +394,14 @@ impl LiveCore {
         let cut = pos_cut || rot_cut || zoom_cut;
         // (Objects moved this frame: re-posed triangles or moved instances, e.g. a crowd's walkers.)
         let blur = self.blur.0 > 0.0 && (moved || self.pose_reposed || self.inst_moved) && !cut;
+        // 必须在本帧提交实例、清除形变标记之前判定。灯光和逐像素响应遮罩还要在着色器中检查。
+        let fixed_sensor = history == SensorHistory::Progressive
+            && reconstruction.composes_output() && self.view_mode == 0 && !self.path_film
+            && !self.dynamic_res && (iw, ih) == (w, h) && (self.reset || self.prev_isz == (iw, ih))
+            && (self.reset || !moved) && sim_dt == 0.0 && !self.pose_reposed && !self.inst_moved
+            && !self.sc.moving_instances && !gpu::Gpu::has_grid_sim(&self.sc.up)
+            && self.sc.up.particles.is_none() && self.sc.up.gpu_particles.is_none()
+            && self.sc.up.translucent.is_none() && !self.live_lighting() && !self.emitter_motion;
         // Camera motion is reprojected exactly (disocclusions are rejected per pixel), so history survives motion;
         // the cap only bounds smearing of view-dependent shading (glossy reflections).
         // Diffuse lighting reprojects exactly with the camera; view-dependent specular is handled per pixel (temporal pass).
@@ -510,7 +537,8 @@ impl LiveCore {
         let prev_cu = self.prev_cam.uniform(self.aspect);
         for k in 0..spp.max(1) {
             let mut p = self.sc.base;
-            p.execution = [kernel.features, kernel.approx, 0, 0];
+            // 取景和保存都从同一帧状态决定重建。不要挪用 motion.y：它会切换原始信号。
+            p.execution = [kernel.features, kernel.approx, fixed_sensor as u32, 0];
             // A negative w carries camera-only gain. Zero and one retain the original ABI.
             if p.background[3] == 0.0 && self.background_ev != 0.0 {
                 p.background[3] = -self.background_ev.exp2();
@@ -909,7 +937,7 @@ impl LiveCore {
             dof: dof_params(self.view.dof.as_ref(), cam.tan_half_fov, w, h),
             jit: [jitter.0, jitter.1, guide_jitter.0, guide_jitter.1],
             state: [1 - self.frame % 2, decoupled as u32, media as u32, (decoupled && self.prev_decoupled) as u32],
-            lt: [tile_at.0, tile_at.1, 0, layout::light_tiles(iw)],
+            lt: [tile_at.0, tile_at.1, fixed_sensor as u32, layout::light_tiles(iw)],
             lens: self.lens,
             lens2: self.lens2,
             lens3: self.lens3,

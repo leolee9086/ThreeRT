@@ -131,7 +131,7 @@ fn seen_by_rays(c: &LiveCore, record: u32) -> bool {
 }
 
 /// Part of a GPU buffer, read back.
-fn read_back<T: bytemuck::Pod>(c: &LiveCore, b: &wgpu::Buffer, at: u64, bytes: u64) -> Vec<T> {
+pub(super) fn read_back<T: bytemuck::Pod>(c: &LiveCore, b: &wgpu::Buffer, at: u64, bytes: u64) -> Vec<T> {
     let to = c.g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     let mut e = c.g.device.create_command_encoder(&Default::default());
     e.copy_buffer_to_buffer(b, at, &to, 0, bytes);

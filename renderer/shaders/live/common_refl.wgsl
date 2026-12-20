@@ -35,7 +35,7 @@ struct LiveParams {
     dof: vec4<f32>,    // depth of field: CoC radius of infinity (output px; 0 = off), focus distance (m), max radius (px), -
     jit: vec4<f32>,    // this frame's sub-pixel jitter (every traced sample's: x, y in 0 .. 1 of a traced pixel); the output grid's guides' (z, w in 0 .. 1 of an output pixel: `gcompose`)
     state: vec4<u32>,  // which half of the lasting buffers is this frame's (0 / 1; `this_half`), the output grid is composed from its own guides (1; `gcompose`, `gupscale`), the scene has media the camera's rays are marched through (1), the previous frame's output was composed so too (1: `Thin`'s records of it are there)
-    lt: vec4<u32>,     // the light tiles (`light_tiles`): this frame's grid offset x, y (traced pixels), -, tiles a row
+    lt: vec4<u32>,     // the light tiles (`light_tiles`): this frame's grid offset x, y (traced pixels), fixed sensor, tiles a row
     lens: vec4<f32>,   // lens flare (post.rs `lens_flare_at`): intensity (0 = off), threshold, ghost dispersal, halo radius
     lens2: vec4<f32>,  // lens flare chroma shift, lens dirt intensity (0 = off), lens dirt UV scale, -
     lens3: vec4<f32>,  // lens dirt linear RGB tint, -
@@ -58,7 +58,8 @@ struct LiveParams {
 // (`this_half`), and the previous frame's, which they read (`last_half`); live/frame.rs alternates them (`L.state.x`). A half
 // is L.size.x * L.size.y elements, indexed by traced sample (by output pixel: `color_hist`).
 //   diffuse_hist  the diffuse irradiance's history: rgb, frames (`dtemporal`; the à-trous passes read its length)
-//   diffuse_mom   its luminance moments: mean, mean square, -, 1 where written (`dtemporal`); z: within the frame
+//   diffuse_mom   xy: diffuse luminance moments. w: positive where valid; fixed-grid specular variance,
+//                 floored at 1e-30 (0 marks a cleared pixel). z: within the frame
 //                 the diffuse history's drift factor (`dtemporal`), then the specular history's change chart
 //                 (`stemporal` reads the one and writes the other into the half `dtemporal` has written: `spec_chart`)
 //   diffuse_fast  the diffuse history's change chart and drift ("The response of the histories"), eight bits each:
@@ -67,7 +68,7 @@ struct LiveParams {
 //   spec_hist     the specular history: rgb, frames (`stemporal`)
 //   gbuffer       octahedral normal, view depth (0 = sky), roughness (`stemporal`; `GB`); once the temporal passes
 //                 have read the previous half, `lock_carry` puts its locks' depths into it (`judge` reads it)
-//   color_hist    the output grid's colour history: rgb, samples (`upscale`)
+//   color_hist    the output grid's colour history: rgb, temporal weight (`upscale`)
 //   up_state      the upscaler's state per traced sample (`track`): x, y `Flicker`; z, w `Lock` (its life and the
 //                 view depth of what it is for; where in the traced pixel that is, f16 each)
 // What lives within a frame shares buffers whose uses do not overlap (the passes run in live/layout.rs `PASSES` order):

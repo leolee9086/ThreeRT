@@ -287,9 +287,10 @@ pub struct Params {
     pub aperture: [[f32; 4]; 3],
     pub film_window: [u32; 4],
     pub camera_clip: [f32; 4],
+    /// 材质和实例能力位、近似设置、固定传感器重建标记、保留。
+    pub execution: [u32; 4],
     /// 静态介质：实际模式、位图相对词偏移、实例目录长度、预检建议模式。
     /// 预检本身不授予早停权，交互内核默认读取模式 0。
-    pub execution: [u32; 4],
     pub interior_contact: [u32; 4],
 }
 
