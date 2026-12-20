@@ -11,6 +11,8 @@ mod plan;
 use plan::Plan;
 mod stats;
 use stats::{ms, Stats};
+mod transfer;
+use transfer::Transfer;
 
 /// Bound temporal influence by exchanging actual history, not by resetting every N frames.
 /// A-trous: 2*(1+2+4+8+16) = 62; the final judge/rejection/bilinear and
@@ -150,110 +152,6 @@ impl Reuse {
     }
 }
 
-struct Transfer<'a> {
-    core: &'a LiveCore,
-    window: NativeWindow,
-    done: u32,
-    stats: &'a mut Stats,
-}
-
-impl Transfer<'_> {
-    // One packed file plane at a time. Address in u64 even for 32-bit shader
-    // indices: the 20K history is larger than 4 GiB even without reservoirs.
-    fn copy(
-        &mut self,
-        file: &mut File,
-        layers: impl Iterator<Item = Layer>,
-        save: bool,
-    ) -> Result<()> {
-        let g = &self.core.g;
-        let mut plane = 0u64;
-        let mut staging: Option<wgpu::Buffer> = None;
-        let mut upload = Vec::new();
-        for layer in layers {
-            let bpp = layer.bytes();
-            let lists = matches!(layer, Layer::Lists);
-            let r = self.window.region(lists, self.done, save);
-            let [x, y] = r.rect.at;
-            let [w, h] = r.rect.size;
-            let (src, bank) = layer.source(self.core, self.done)?;
-            let pitch = u64::from(r.pitch) * bpp;
-            let row = u64::from(w) * bpp;
-            let start = bank + u64::from(y - r.local[1]) * pitch + u64::from(x - r.local[0]) * bpp;
-            let end = start + u64::from(h.saturating_sub(1)) * pitch + row;
-            let disk =
-                |i: u32| plane + (u64::from(y + i) * u64::from(r.stride) + u64::from(x)) * bpp;
-            if w != 0 && h != 0 {
-                ensure!(
-                    end <= src.size,
-                    "native history layer exceeds GPU buffer ({end} > {})",
-                    src.size
-                );
-                let offset = src.offset + start;
-                if save {
-                    // Copy complete working rows in one command and crop while mapped.
-                    // This avoids a command per scanline on both graphics backends.
-                    let len = end - start;
-                    if staging.as_ref().is_none_or(|b| b.size() < len) {
-                        staging = Some(g.device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("native history readback"),
-                            size: len,
-                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                            mapped_at_creation: false,
-                        }));
-                    }
-                    let read = staging.as_ref().unwrap();
-                    let mut e = g.device.create_command_encoder(&Default::default());
-                    e.copy_buffer_to_buffer(&src.buffer, offset, read, 0, len);
-                    g.queue.submit([e.finish()]);
-                    self.stats.map_count += 1;
-                    self.stats.copy_bytes += len;
-                    let wait = Instant::now();
-                    display::read_mapped(&g.device, read, len, |bytes| {
-                        self.stats.map_wait_ms += ms(wait);
-                        let io = Instant::now();
-                        for i in 0..h {
-                            let pos = (u64::from(i) * pitch) as usize;
-                            file.seek(SeekFrom::Start(disk(i)))?;
-                            file.write_all(&bytes[pos..pos + row as usize])?;
-                        }
-                        self.stats.write_ms += ms(io);
-                        self.stats.writes += u64::from(h);
-                        if matches!(layer, Layer::Linear) {
-                            self.stats.linear_bytes += row * u64::from(h);
-                        } else {
-                            self.stats.history_bytes += row * u64::from(h);
-                        }
-                        Ok(())
-                    })?;
-                } else {
-                    // A read covers the complete working area, including the halo.
-                    // The only padding is an unused last light-list column.
-                    upload.resize((end - start) as usize, 0);
-                    let io = Instant::now();
-                    for i in 0..h {
-                        let pos = (u64::from(i) * pitch) as usize;
-                        file.seek(SeekFrom::Start(disk(i)))?;
-                        file.read_exact(&mut upload[pos..pos + row as usize])?;
-                    }
-                    self.stats.read_ms += ms(io);
-                    self.stats.reads += u64::from(h);
-                    self.stats.read_bytes += row * u64::from(h);
-                    self.stats.upload_bytes += end - start;
-                    g.queue.write_buffer(&src.buffer, offset, &upload);
-                }
-            }
-            let rows = if lists {
-                layout::light_tiles(self.window.full[1])
-            } else {
-                self.window.full[1]
-            };
-            plane += u64::from(rows) * u64::from(r.stride) * bpp;
-        }
-        Ok(())
-    }
-}
-
 /// A sealed epoch may be used as input, but never as its own output.
 pub struct NativeHistory {
     file: File,
@@ -279,6 +177,7 @@ pub struct NativeEpoch {
     previous: Option<NativeHistory>,
     swap: Option<File>,
     linear: File,
+    staging: Option<wgpu::Buffer>,
     reuse: Option<Reuse>,
     jitter: Option<[f32; 2]>,
     camera: Camera,
@@ -391,7 +290,7 @@ impl LiveCore {
                 done: p.frames,
                 stats,
             }
-            .copy(&mut p.file, p.reuse.layers(), false)?;
+            .restore(p)?;
             self.lreuse_fresh = !p.reuse.direct;
             self.ireuse_fresh = !p.reuse.indirect;
             if p.reuse.lists {
@@ -466,6 +365,7 @@ impl NativeEpoch {
             jitter: None,
             camera: core.cam,
             time: core.time,
+            staging: None,
             stats: Stats::new(cores, core.frame),
         })
     }
@@ -538,10 +438,12 @@ impl NativeEpoch {
             window,
             done: self.start + self.samples,
         };
-        t.copy(&mut self.linear, std::iter::once(Layer::Linear), true)?;
-        if let Some(f) = &mut self.swap {
-            t.copy(f, reuse.layers(), true)?;
-        }
+        t.save(
+            reuse,
+            &mut self.linear,
+            self.swap.as_mut(),
+            &mut self.staging,
+        )?;
         self.stats.save_ms += ms(save);
         self.completed += 1;
         self.cursor = 0;

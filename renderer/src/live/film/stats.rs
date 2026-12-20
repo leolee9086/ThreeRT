@@ -10,6 +10,7 @@ pub(super) struct Stats {
     pub(super) windows: u32,
     pub(super) work_pixels: u64,
     pub(super) map_count: u64,
+    pub(super) staging_peak: u64,
     pub(super) map_wait_ms: f64,
     pub(super) copy_bytes: u64,
     pub(super) upload_bytes: u64,
