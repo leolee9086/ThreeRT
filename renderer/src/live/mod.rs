@@ -56,6 +56,10 @@ pub use surface_edit::{Coating, SurfaceId, SurfaceFactors, SurfaceState};
 mod frame;
 mod display;
 pub use display::{DisplayExposure, DisplayProfile};
+#[cfg(not(target_arch = "wasm32"))]
+mod film;
+#[cfg(not(target_arch = "wasm32"))]
+pub use film::{NativeEpoch, NativeHistory, NATIVE_EPOCH_FRAMES};
 mod frame_gen;
 #[cfg(dlss)]
 mod dlss;
@@ -984,6 +988,9 @@ impl LiveCore {
     /// The scene's lighting is changing: something moved or was edited in the last 45 frames, or the scene has active
     /// spark lights (light-sampled particles currently shown, powered, and within their emission window).
     fn live_lighting(&self) -> bool {
+        // A locked native film is a static lighting snapshot. Physical submission order
+        // (including pages already rendered) must not age its temporal response.
+        if self.native_window_active() { return false; }
         let sparks_active = self.spark_lights
             && self.g.spark_lights_live(&self.sc.up, &self.sc.tables.objects, self.sc.tables.stride, shader_time(self.time));
         sparks_active || (self.lit_changed > 0 && self.frame.wrapping_sub(self.lit_changed) < 45)
@@ -1033,11 +1040,17 @@ impl LiveCore {
         self.reset_history();
     }
 
+    fn native_window_active(&self) -> bool {
+        !self.path_film && self.sc.base.film_window[3] != 0
+    }
+
     pub fn has_film_cache(&self) -> bool { self.cache.is_some() }
 
     /// 用工作网格覆盖完整相机视锥。先导阶段使用独立随机域，不能作为生产样本。
     pub fn begin_film_pilot(&mut self, full:[u32;2]) -> anyhow::Result<()> {
-        anyhow::ensure!(self.path_film && full[0]>0 && full[1]>0 && self.cache.is_some(), "film pilot requires a radiance cache");
+        anyhow::ensure!(full[0] > 0 && full[1] > 0 && self.cache.is_some(), "film pilot requires a radiance cache");
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.path_film { self.validate_native_film()?; }
         self.aspect=full[0] as f32/full[1] as f32;
         self.sc.base.film_window=[0;4];
         self.film_epoch=self.frame;

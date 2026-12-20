@@ -46,10 +46,11 @@ fn film_ndc(local: vec2<f32>, jitter: vec2<f32>, size: vec2<u32>) -> vec2<f32> {
     let extent = vec2<f32>(select(size, P.film_window.zw, P.film_window.w > 0u));
     return ((pixel + jitter) / extent * 2.0 - 1.0) * vec2<f32>(1.0, -1.0);
 }
-fn film_history_uv(ndc: vec2<f32>) -> vec2<f32> {
+// 直接返回工作区内像素位置。局部归一化再乘回来会在像素和灯光格的边缘跨一格。
+fn film_history_pixel(ndc: vec2<f32>) -> vec2<f32> {
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if (P.film_window.w == 0u) { return uv; }
-    return (uv * vec2<f32>(P.film_window.zw) - vec2<f32>(P.film_window.xy)) / vec2<f32>(P.ltile2.xy);
+    let full = select(P.ltile2.xy, P.film_window.zw, P.film_window.w > 0u);
+    return uv * vec2<f32>(full) - vec2<f32>(P.film_window.xy);
 }
 
 // Pixel footprint for texture LOD: the output resolution when tracing below it (upsampled like UE TSR's mip bias).

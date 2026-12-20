@@ -494,7 +494,8 @@ fn mblur(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (len_c > L.post.w) { vc *= L.post.w / len_c; }
     let lc = min(len_c, L.post.w);
     let zc = view_depth(i);
-    let jit = f32(((gid.x * 73856093u) ^ (gid.y * 19349663u) ^ (L.size.z * 83492791u)) & 1023u) / 1024.0 - 0.5;
+    let sensor = gid.xy + L.film.xy;
+    let jit = f32(((sensor.x * 73856093u) ^ (sensor.y * 19349663u) ^ (L.size.z * 83492791u)) & 1023u) / 1024.0 - 0.5;
     var sum = c / lc;
     var wsum = 1.0 / lc;
     for (var k = 0; k < MB_SAMPLES; k++) {

@@ -168,6 +168,10 @@ pub(super) const PASSES: &[(&str, Grid)] = &[
     ("post", Grid::Output),
 ];
 
+pub(super) fn display_pass(name: &str) -> bool {
+    PASSES.iter().skip_while(|p| p.0 != "lum_down").any(|p| p.0 == name)
+}
+
 /// The passes of the view modes (`LiveParams::mode`.x above 0): a frame in the lit picture does not run them (the
 /// per-pass profile times an empty pass for each, to keep its timestamps in `PASSES`' order).
 pub(super) const VIEW_MODE_PASSES: &[&str] = &["view_raw", "view_hdr", "view_sample"];

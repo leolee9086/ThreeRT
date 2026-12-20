@@ -664,7 +664,7 @@ impl KernelBufs {
     /// record: its view makes it for what it traces), with this radiance cache, loop guard's count, and native
     /// reservoir buffer.
     fn separate(d: &wgpu::Device, cache: CacheBuffers, guard: Option<Buf>, reservoirs: Option<Buf>, view: [u64; 5]) -> KernelBufs {
-        let sb = |k: usize| Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some(VIEW_BUFFERS[k]), size: view[k], usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }));
+        let sb = |k: usize| Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some(VIEW_BUFFERS[k]), size: view[k], usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | if k == 3 { wgpu::BufferUsages::COPY_DST } else { wgpu::BufferUsages::empty() }, mapped_at_creation: false }));
         KernelBufs { cache, refl: sb(0), motion: sb(1), direct: sb(2), lists: sb(3), first: sb(4), deferred: Some(deferred_buffer(d, 1)), guard, reservoirs, merged: None }
     }
 

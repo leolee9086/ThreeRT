@@ -153,6 +153,13 @@ fn spec_store(slot: u32, i: u32, c: vec4<f32>) {
     spec_pp[slot * L.size.x * L.size.y + i] = vec2<u32>(pack2x16float(v.rg), pack2x16float(v.ba));
 }
 
+// 整帧、不同跨度的窗口必须在同一个随机域，储存地址仍是本地索引。
+fn film_index(q: u32) -> u32 {
+    if (all(L.film.xy == vec2<u32>(0u)) && L.film.z == L.size.x) { return q; }
+    let xy = vec2<u32>(q % L.isz.x, q / L.isz.x) + L.film.xy;
+    return xy.y * L.film.z + xy.x;
+}
+
 // 块内坐标只用于寻址。射线和反投影共享整幅相机；换块时宿主已重置历史。
 fn film_plane(c: Cam, local: vec2<f32>) -> vec3<f32> {
     let ndc = ((local + vec2<f32>(L.film.xy)) / vec2<f32>(L.film.zw) * 2.0 - 1.0) * vec2<f32>(1.0, -1.0);
@@ -388,7 +395,7 @@ fn refl(@builtin(global_invocation_id) gid: vec3<u32>) {
             let v = -d;
             let nov = max(dot(n, v), 1e-4);
             let radius = clamp(rough * 24.0, 1.0, 10.0);
-            let rot = f32((i * 2654435761u + L.size.z * 40503u) >> 8u) / 16777216.0 * 6.2831853;
+            let rot = f32((film_index(i) * 2654435761u + L.size.z * 40503u) >> 8u) / 16777216.0 * 6.2831853;
             var sum = vec3<f32>(0.0);
             var wsum = 0.0;
             var tsum = 0.0;
@@ -467,7 +474,12 @@ fn sample_under(x: u32, y: u32) -> u32 {
 
 // Position of traced sample (qx, qy), in output pixels: every sample of a frame has the frame's jitter.
 fn sample_pos(qx: i32, qy: i32) -> vec2<f32> {
-    return (vec2<f32>(f32(qx), f32(qy)) + L.jit.xy) * vec2<f32>(f32(L.size.x) / f32(L.isz.x), f32(L.size.y) / f32(L.isz.y));
+    let p = vec2<f32>(f32(qx), f32(qy));
+    if (all(L.size.xy == L.isz.xy)) {
+        let origin = vec2<f32>(L.film.xy);
+        return ((p + origin) + L.jit.xy) - origin;
+    }
+    return (p + L.jit.xy) * (vec2<f32>(L.size.xy) / vec2<f32>(L.isz.xy));
 }
 
 

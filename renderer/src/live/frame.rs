@@ -198,6 +198,20 @@ fn decoupled_runs(decoupled: bool, name: &str) -> bool {
     if decoupled { !layout::DECOUPLED_SKIPS.contains(&name) } else { !layout::DECOUPLED_PASSES.contains(&name) }
 }
 
+pub(super) fn light_tile_offset(sample_frame: u32) -> (u32, u32) {
+    let at = |base| ((halton(sample_frame % 64 + 1, base) * 8.0) as u32).min(7);
+    (at(2), at(3))
+}
+
+impl LiveCore {
+    pub(super) fn has_resampled_lights(&self) -> bool {
+        let b = &self.sc.base;
+        let (local, casting) = (b.counts[0] - b.counts2[0], b.counts[0] - b.counts2[3]);
+        self.direct_pass && (b.counts[1] > 0 || local.min(casting) as usize > gpu::RIS_EXACT)
+    }
+}
+
+
 impl LiveCore {
     /// The kernel this frame runs. The scene's (`up.kernel`: an edit that brings a feature or a function changes it)
     /// where what a frame asks of it is made; else the one the view has, while the scene's is made on another thread
@@ -236,7 +250,6 @@ impl LiveCore {
     /// reference from the parameters.
     pub(super) fn update_light_lod(&mut self) {
         let d0 = LIGHT_LOD_D0;
-        let (w, h) = (self.w, self.h);
         let b = &mut self.sc.base;
         // The light tree weighs emitters by their distance to each shading point itself: no light LOD, no cull.
         if d0 <= 0.0 || self.sc.tables.emitter_tris.is_empty() || b.ltree[3] > 0.5 {
@@ -246,7 +259,7 @@ impl LiveCore {
         let dir = glam::Vec3::new(b.lod_view[0], b.lod_view[1], b.lod_view[2]);
         let turned = b.emit_power[2] > 0.0 && dir.dot(self.cam.fwd) < LIGHT_LOD_TURN.to_radians().cos();
         // The frustum's half-diagonal: tan = tan(fov / 2) x sqrt(1 + aspect^2).
-        let half = (self.cam.tan_half_fov * (1.0 + (w as f32 / h as f32).powi(2)).sqrt()).atan() + EMITTER_CULL_MARGIN.to_radians();
+        let half = (self.cam.tan_half_fov * (1.0 + self.aspect.powi(2)).sqrt()).atan() + EMITTER_CULL_MARGIN.to_radians();
         let cone = half.min(std::f32::consts::PI).cos();
         if b.light_lod[3] > 0.0 && r.distance(self.cam.pos) < 15.0 && !turned && b.lod_view[3] == cone {
             return;
@@ -353,11 +366,7 @@ impl LiveCore {
         }
         self.ensure_first(iw as u64 * ih as u64);
         self.ensure_deferred(iw as u64 * ih as u64);
-        let has_resampled = {
-            let b = &self.sc.base;
-            let (local, casting) = (b.counts[0] - b.counts2[0], b.counts[0] - b.counts2[3]);
-            self.direct_pass && (b.counts[1] > 0 || local.min(casting) as usize > gpu::RIS_EXACT)
-        };
+        let has_resampled = self.has_resampled_lights();
         self.ensure_light_reservoirs(iw as u64 * ih as u64, self.light_reuse && has_resampled, self.indirect_reuse && self.cache.is_some(), reconstruction.guides());
         if self.sc.up.translucent.is_some() {
             self.targets.translucent_low(&self.g);
@@ -525,7 +534,7 @@ impl LiveCore {
         if self.reset || !tiles_on {
             self.light_tiles = None;
         }
-        let tile_at = (((halton(sample_frame % 64 + 1, 2) * 8.0) as u32).min(7), ((halton(sample_frame % 64 + 1, 3) * 8.0) as u32).min(7));
+        let tile_at = light_tile_offset(sample_frame);
         // Something moves (triangles re-transformed, instances' transforms): the kernel writes motion vectors.
         let moving = self.sc.moving_instances || gpu::Gpu::particle_meshes(&self.sc.up);
         // (Whether this frame's first sample ran the emitter weight passes with their timestamps.)
@@ -599,7 +608,7 @@ impl LiveCore {
                 && !self.lreuse_fresh
                 && self.prev_isz.0 > 0
                 && self.lreuse_cap >= self.prev_isz.0 * self.prev_isz.1;
-            let just_lit_edited = self.lit_changed > 0 && self.lit_changed == self.frame.max(1);
+            let just_lit_edited = !self.native_window_active() && self.lit_changed > 0 && self.lit_changed == self.frame.max(1);
             let ireuse_prev_valid = multi_ireuse
                 && !self.reset
                 && !cut
@@ -610,7 +619,7 @@ impl LiveCore {
             p.ltile2[3] = if multi_lreuse || multi_ireuse || jspec_active {
                 (self.lreuse_cap << 7)
                     | (multi_lreuse as u32)
-                    | ((self.frame & 1) << 1)
+                    | ((sample_frame & 1) << 1)
                     | ((prev_valid as u32) << 2)
                     | ((self.live_lighting() as u32) << 3)
                     | ((jspec_active as u32) << 4)
@@ -924,7 +933,7 @@ impl LiveCore {
             film,
             cur: cam.uniform(aspect),
             prev: self.prev_cam.uniform(aspect),
-            size: [w, h, self.frame, (self.reset || cut || reconstruction.history_free()) as u32],
+            size: [w, h, sample_frame, (self.reset || cut || reconstruction.history_free()) as u32],
             misc2: [1.0, SAMPLE_CEILING, shutter, spp.max(1) as f32],
             mode: [
                 self.view_mode, self.reconstructor.white_units() as u32,
@@ -936,7 +945,7 @@ impl LiveCore {
             isz: [iw, ih, self.prev_isz.0, self.prev_isz.1],
             dof: dof_params(self.view.dof.as_ref(), cam.tan_half_fov, w, h),
             jit: [jitter.0, jitter.1, guide_jitter.0, guide_jitter.1],
-            state: [1 - self.frame % 2, decoupled as u32, media as u32, (decoupled && self.prev_decoupled) as u32],
+            state: [1 - sample_frame % 2, decoupled as u32, media as u32, (decoupled && self.prev_decoupled) as u32],
             lt: [tile_at.0, tile_at.1, fixed_sensor as u32, layout::light_tiles(iw)],
             lens: self.lens,
             lens2: self.lens2,
@@ -953,7 +962,7 @@ impl LiveCore {
                 let base_time = shader_time(self.time);
                 let rain = self.sc.base.time[1];
                 let wetness = self.sc.base.time[2];
-                fx.prepare(&g.queue, &self.post_shaders, (w, h), (iw, ih), self.frame, auto_exp, b.on, base_time, dt, rain, wetness, self.view.exposure)
+                fx.prepare(&g.queue, &self.post_shaders, (w, h), (iw, ih), sample_frame, auto_exp, b.on, base_time, dt, rain, wetness, self.view.exposure)
             } else {
                 0
             }
@@ -1009,6 +1018,7 @@ impl LiveCore {
         let mut before_post: Option<[wgpu::CommandBuffer; 2]> = None;
         let mut mapping: Vec<usize> = vec![];
         let use_provider = reconstruction.external();
+        let window = self.native_window_active();
         let mut provider_failed = false;
         let mut reconstruct = |e: &mut wgpu::CommandEncoder| {
             match self.reconstructor.encode(g, e, size, cam, self.aspect, jitter, self.view.exposure, self.reset || cut) {
@@ -1033,7 +1043,11 @@ impl LiveCore {
         };
         // Which passes this frame dispatches: each as it would run alone, then the native tier's fused passes in place of
         // their parts (layout::FUSED).
-        let base = |name: &str| !reconstruction.skips(name) && (self.view_mode != 0 || !layout::VIEW_MODE_PASSES.contains(&name)) && (tiles_on || name != layout::LIGHT_TILES_PASS) && decoupled_runs(decoupled, name);
+        // Never run metering, bloom or optics on a crop. Develop the assembled linear
+        // version with DisplayProfile, using the same passes and global reduction grid.
+        let base = |name: &str| !(window && layout::display_pass(name))
+            && !reconstruction.skips(name) && (self.view_mode != 0 || !layout::VIEW_MODE_PASSES.contains(&name))
+            && (tiles_on || name != layout::LIGHT_TILES_PASS) && decoupled_runs(decoupled, name);
         let fuse = self.fuse_passes && self.g.is_native_tier();
         let runs = |name: &str| layout::runs_fused(name, fuse, base);
         if let Some(p) = &self.profile {

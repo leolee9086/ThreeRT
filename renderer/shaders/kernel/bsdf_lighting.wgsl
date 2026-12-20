@@ -865,8 +865,7 @@ fn lt_list_start(p: vec3<f32>) {
     let z = dot(d, P.lt_cam[1].xyz);
     if (z <= 1e-4) { return; }
     let ndc = vec2<f32>(dot(d, P.lt_cam[2].xyz) / (z * P.lt_cam[0].w * P.lt_cam[1].w), dot(d, P.lt_cam[3].xyz) / (z * P.lt_cam[0].w));
-    let uv = clamp(film_history_uv(ndc), vec2<f32>(0.0), vec2<f32>(1.0));
-    let q = min(vec2<u32>(uv * vec2<f32>(P.ltile2.xy)), P.ltile2.xy - 1u);
+    let q = vec2<u32>(clamp(film_history_pixel(ndc), vec2<f32>(0.0), vec2<f32>(P.ltile2.xy - 1u)));
     let c = q + vec2<u32>(P.ltile.z & 0xffffu, P.ltile.z >> 16u);
     lt_list = ((c.y / LT_TILE) * P.ltile.y + c.x / LT_TILE) * LT_LIST;
     if (lt_list + LT_LIST > lists_len()) { return; }

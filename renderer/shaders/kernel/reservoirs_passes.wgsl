@@ -144,9 +144,9 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 dot(d_cam, P.lt_cam[2].xyz) / (z_cam * P.lt_cam[0].w * P.lt_cam[1].w),
                 dot(d_cam, P.lt_cam[3].xyz) / (z_cam * P.lt_cam[0].w)
             );
-            let uv = film_history_uv(ndc);
-            if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
-                let fcoord = uv * vec2<f32>(P.ltile2.xy) - 0.5;
+            let pos = film_history_pixel(ndc);
+            if (all(pos >= vec2<f32>(0.0)) && all(pos < vec2<f32>(P.ltile2.xy))) {
+                let fcoord = pos - 0.5;
                 let base_c = vec2<i32>(floor(fcoord));
                 let frac_c = fcoord - vec2<f32>(base_c);
                 let sx = select(0, 1, frac_c.x >= 0.5);
@@ -879,9 +879,9 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                     dot(d_cam, P.lt_cam[2].xyz) / (z_cam * P.lt_cam[0].w * P.lt_cam[1].w),
                     dot(d_cam, P.lt_cam[3].xyz) / (z_cam * P.lt_cam[0].w)
                 );
-                let uv = film_history_uv(ndc);
-                if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
-                    let fcoord = uv * vec2<f32>(P.ltile2.xy) - 0.5;
+                let pos = film_history_pixel(ndc);
+                if (all(pos >= vec2<f32>(0.0)) && all(pos < vec2<f32>(P.ltile2.xy))) {
+                    let fcoord = pos - 0.5;
                     let base_c = vec2<i32>(floor(fcoord));
                     let frac_c = fcoord - vec2<f32>(base_c);
                     let sx = select(0, 1, frac_c.x >= 0.5);

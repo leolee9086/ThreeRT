@@ -230,7 +230,7 @@ fn chart_drop(dev: f32, spread: f32) -> f32 {
 
 // Three numbers in 0 .. 1 for sample q this frame, to round the chart's level at random.
 fn chart_dither(q: u32) -> vec3<f32> {
-    let k = q * 2654435761u + L.size.z * 40503u;
+    let k = film_index(q) * 2654435761u + L.size.z * 40503u;
     return vec3<f32>(f32((k * 3u) >> 8u), f32((k * 5u + 0x9e3779b9u) >> 8u), f32((k * 7u + 0x3c6ef372u) >> 8u)) / 16777216.0;
 }
 
