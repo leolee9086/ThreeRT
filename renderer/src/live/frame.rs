@@ -17,6 +17,8 @@ pub(super) struct FrameTimer {
     /// Per slot: the pairs its frame wrote (bit a pair).
     pub(super) ran: [u8; TIMER_SLOTS],
     pub(super) slot: usize,
+    /// 最近一个已回收帧的重建与后处理 pass，不含主射线。
+    pub(super) post_ms: f32,
 }
 
 /// (A frame holds its slot for about three frames: written, resolved in the next one, read after that.)
@@ -77,6 +79,7 @@ impl FrameTimer {
             spps: [1; TIMER_SLOTS],
             ran: [0; TIMER_SLOTS],
             slot: 0,
+            post_ms: 0.0,
         }
     }
 
@@ -99,6 +102,7 @@ impl FrameTimer {
                     latest_ae = Some((frame, ae[0]));
                 }
                 if let Some(ms) = frame_gpu_ms(&t, self.spps[k], period_ns).filter(|_| latest.is_none_or(|(_, f, ..)| frame.wrapping_sub(f) as i32 > 0)) {
+                    self.post_ms = t[3].saturating_sub(t[2]) as f32 * period_ns * 1e-6;
                     latest = Some((ms, frame, t[1].saturating_sub(t[0]) as f32 * period_ns * 1e-6, fg_gpu_ms(&t, period_ns)));
                 }
             }

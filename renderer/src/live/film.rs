@@ -5,6 +5,10 @@ use super::*;
 use anyhow::{ensure, Context};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::time::Instant;
+
+mod stats;
+use stats::{ms, Stats};
 
 /// Bound temporal influence by exchanging actual history, not by resetting every N frames.
 /// A-trous: 2*(1+2+4+8+16) = 62; the final judge/rejection/bilinear and
@@ -172,12 +176,18 @@ struct Transfer<'a> {
     core: &'a LiveCore,
     window: NativeWindow,
     done: u32,
+    stats: &'a mut Stats,
 }
 
 impl Transfer<'_> {
     // One packed file plane at a time. Address in u64 even for 32-bit shader
     // indices: the 20K history is larger than 4 GiB even without reservoirs.
-    fn copy(&self, file: &mut File, layers: impl Iterator<Item = Layer>, save: bool) -> Result<()> {
+    fn copy(
+        &mut self,
+        file: &mut File,
+        layers: impl Iterator<Item = Layer>,
+        save: bool,
+    ) -> Result<()> {
         let g = &self.core.g;
         let mut plane = 0u64;
         let mut staging: Option<wgpu::Buffer> = None;
@@ -218,11 +228,23 @@ impl Transfer<'_> {
                     let mut e = g.device.create_command_encoder(&Default::default());
                     e.copy_buffer_to_buffer(&src.buffer, offset, read, 0, len);
                     g.queue.submit([e.finish()]);
+                    self.stats.map_count += 1;
+                    self.stats.copy_bytes += len;
+                    let wait = Instant::now();
                     display::read_mapped(&g.device, read, len, |bytes| {
+                        self.stats.map_wait_ms += ms(wait);
+                        let io = Instant::now();
                         for i in 0..h {
                             let pos = (u64::from(i) * pitch) as usize;
                             file.seek(SeekFrom::Start(disk(i)))?;
                             file.write_all(&bytes[pos..pos + row as usize])?;
+                        }
+                        self.stats.write_ms += ms(io);
+                        self.stats.writes += u64::from(h);
+                        if matches!(layer, Layer::Linear) {
+                            self.stats.linear_bytes += row * u64::from(h);
+                        } else {
+                            self.stats.history_bytes += row * u64::from(h);
                         }
                         Ok(())
                     })?;
@@ -230,11 +252,16 @@ impl Transfer<'_> {
                     // A read covers the complete working area, including the halo.
                     // The only padding is an unused last light-list column.
                     upload.resize((end - start) as usize, 0);
+                    let io = Instant::now();
                     for i in 0..h {
                         let pos = (u64::from(i) * pitch) as usize;
                         file.seek(SeekFrom::Start(disk(i)))?;
                         file.read_exact(&mut upload[pos..pos + row as usize])?;
                     }
+                    self.stats.read_ms += ms(io);
+                    self.stats.reads += u64::from(h);
+                    self.stats.read_bytes += row * u64::from(h);
+                    self.stats.upload_bytes += end - start;
                     g.queue.write_buffer(&src.buffer, offset, &upload);
                 }
             }
@@ -279,6 +306,7 @@ pub struct NativeEpoch {
     jitter: Option<[f32; 2]>,
     camera: Camera,
     time: f32,
+    stats: Stats,
 }
 
 impl LiveCore {
@@ -343,6 +371,7 @@ impl LiveCore {
         &mut self,
         window: NativeWindow,
         previous: Option<&mut NativeHistory>,
+        stats: &mut Stats,
     ) -> Result<()> {
         let [w, h] = window.work.size;
         let [x, y] = window.work.at;
@@ -383,6 +412,7 @@ impl LiveCore {
                 core: self,
                 window,
                 done: p.frames,
+                stats,
             }
             .copy(&mut p.file, p.reuse.layers(), false)?;
             self.lreuse_fresh = !p.reuse.direct;
@@ -460,6 +490,7 @@ impl NativeEpoch {
             jitter: None,
             camera: core.cam,
             time: core.time,
+            stats: Stats::new(pages, core.frame),
         })
     }
 
@@ -488,13 +519,17 @@ impl NativeEpoch {
         };
         let window = NativeWindow::new(self.full, self.edge, page, self.samples);
         if self.cursor == 0 {
-            core.load_native_page(window, self.previous.as_mut())?;
+            self.stats.window(window, self.samples);
+            let load = Instant::now();
+            core.load_native_page(window, self.previous.as_mut(), &mut self.stats)?;
+            self.stats.load_ms += ms(load);
         }
         let logical = self.start + self.cursor;
         ensure!(
             core.frame.wrapping_sub(core.film_epoch) == logical,
             "native submission interleaved with another frame"
         );
+        let submit = Instant::now();
         let mut valid = false;
         core.render_sensor(SensorHistory::Progressive, |_, frame| {
             valid = !frame.reconstruction_failed
@@ -502,6 +537,8 @@ impl NativeEpoch {
                 && frame.trace_size == frame.size
                 && frame.reset == (logical == 0);
         });
+        self.stats.submit_ms += ms(submit);
+        self.stats.sample(core);
         ensure!(valid, "原生成片重建失败、历史中断或分辨率改变");
         self.cursor += 1;
         if self.cursor < self.samples {
@@ -523,7 +560,9 @@ impl NativeEpoch {
                 && self.previous.as_ref().is_none_or(|p| p.reuse == reuse),
             "分页期间光照复用能力发生变化"
         );
-        let t = Transfer {
+        let save = Instant::now();
+        let mut t = Transfer {
+            stats: &mut self.stats,
             core,
             window,
             done: self.start + self.samples,
@@ -532,6 +571,7 @@ impl NativeEpoch {
         if let Some(f) = &mut self.swap {
             t.copy(f, reuse.layers(), true)?;
         }
+        self.stats.save_ms += ms(save);
         self.completed += 1;
         self.cursor = 0;
         Ok(self.completed == self.pages)
@@ -542,6 +582,14 @@ impl NativeEpoch {
         ensure!(self.completed == self.pages, "不能发布未完成的全幅");
         let reuse = self.reuse.context("empty native epoch")?;
         let jitter = self.jitter.context("missing native sample position")?;
+        if self.stats.enabled {
+            eprintln!(
+                "native_epoch start={} frames={} {}",
+                self.start,
+                self.samples,
+                serde_json::to_string(&self.stats)?
+            );
+        }
         let history = self.swap.map(|file| NativeHistory {
             file,
             full: self.full,
