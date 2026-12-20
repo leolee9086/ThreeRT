@@ -54,6 +54,8 @@ mod edits;
 mod surface_edit;
 pub use surface_edit::{Coating, SurfaceId, SurfaceFactors, SurfaceState};
 mod frame;
+mod display;
+pub use display::{DisplayExposure, DisplayProfile};
 mod frame_gen;
 #[cfg(dlss)]
 mod dlss;
@@ -200,6 +202,8 @@ struct LiveParams {
     lens3: [f32; 4],
     /// 工作块原点和完整画幅；普通视口为 [0, 0, w, h]。
     film: [u32; 4],
+    /// 显影条带：[线性输入首行，输出首行，结束行（不含），保留]。
+    strip: [u32; 4],
 }
 
 /// Resampling candidates a vertex the camera sees takes from its pixel's light tile, beside the kernel's RIS_M
@@ -320,6 +324,8 @@ pub struct LiveCore {
     pub frame: u32,
     pub history_len: f32,
     reset: bool,
+    // 使用生效的光学预设而不是从 UI 或磁盘二次推断。
+    display_profile: DisplayProfile,
     /// What the bloom passes do for the preset at the view's size.
     bloom: post::BloomPlan,
     vignette: f32,
@@ -725,6 +731,7 @@ impl LiveCore {
             frame_gen
         };
         let mut core = LiveCore {
+            display_profile: DisplayProfile::from_view(&view),
             background_ev: 0.0,
             kernel: None,
             emitter_motion: false,
@@ -904,32 +911,23 @@ impl LiveCore {
         if key != self.post_key {
             let lut = tonemap_lut(pp);
             self.g.queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &self.targets.lut_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyTextureInfo { texture: &self.targets.optics.lut_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 bytemuck::cast_slice(&lut),
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(LUT * 8), rows_per_image: Some(LUT) },
                 wgpu::Extent3d { width: LUT, height: LUT, depth_or_array_layers: LUT },
             );
             self.post_key = key;
         }
+        self.display_profile = DisplayProfile::from_view(&self.view);
+        let pp = &self.display_profile.post;
+        let mb = &pp.motion_blur;
+        let optics = self.display_profile.optical_uniforms(self.w);
         self.bloom = post::BloomPlan::new(pp, self.w, self.h);
         self.vignette = pp.vignette;
-        // THREERT_NO_GRAIN=1: no film grain (a fresh random pattern every frame; comparisons between frames see it as error).
-        let grain = if std::env::var("THREERT_NO_GRAIN").is_ok_and(|v| v == "1") { 0.0 } else { pp.film_grain };
-        // THREERT_MOTION_BLUR=1: the default motion blur (`desc::MotionBlur`) whatever the preset says; =amount,max,targetFps: those.
-        let mb = match std::env::var("THREERT_MOTION_BLUR").ok().as_deref() {
-            Some("1") => crate::desc::MotionBlur::default(),
-            Some(v) => match v.split(',').map(|x| x.trim().parse::<f32>()).collect::<Result<Vec<_>, _>>().as_deref() {
-                Ok([amount, max, target_fps]) => crate::desc::MotionBlur { amount: *amount, max: *max, target_fps: *target_fps },
-                _ => pp.motion_blur.clone(),
-            },
-            None => pp.motion_blur.clone(),
-        };
-        self.post = [pp.chromatic_aberration, grain, pp.bloom.threshold, mb.max / 100.0 * self.w as f32];
-        let lf = &pp.lens_flare;
-        let ld = &pp.lens_dirt;
-        self.lens = [lf.intensity.max(0.0), lf.threshold.max(0.0), lf.ghost_dispersal.max(0.0), lf.halo_radius.max(0.0)];
-        self.lens2 = [lf.chroma_shift.max(0.0), ld.intensity.max(0.0), ld.scale.max(0.05), 0.0];
-        self.lens3 = [ld.tint.0[0].max(0.0), ld.tint.0[1].max(0.0), ld.tint.0[2].max(0.0), 0.0];
+        self.post = optics.post;
+        self.lens = optics.lens;
+        self.lens2 = optics.lens2;
+        self.lens3 = optics.lens3;
         self.post_shaders = pp.shaders.clone();
         self.blur = (if mb.max > 0.0 { mb.amount.max(0.0) } else { 0.0 }, mb.target_fps);
     }
@@ -1427,19 +1425,7 @@ impl LiveCore {
     #[cfg(not(target_arch = "wasm32"))]
     /// The exposure the last frame was shown at, EV100 (auto exposure: its adapted value).
     pub fn read_ev100(&self) -> Result<f32> {
-        if self.view.exposure_settings.ae2[3] <= 0.5 {
-            return Ok(-self.view.exposure.log2());
-        }
-        let d = &self.g.device;
-        let read = d.create_buffer(&wgpu::BufferDescriptor { label: Some("ae read"), size: 16, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let mut e = d.create_command_encoder(&Default::default());
-        let ae = self.targets.buf("ae_state");
-        e.copy_buffer_to_buffer(&ae.buffer, ae.offset, &read, 0, 16);
-        self.g.queue.submit([e.finish()]);
-        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        d.poll(wgpu::PollType::wait_indefinitely())?;
-        let s = bytemuck::cast_slice::<u8, f32>(&read.slice(..).get_mapped_range().unwrap())[0];
-        Ok(-s.max(1e-30).log2())
+        Ok(-self.display_exposure()?.display.log2())
     }
 
     /// 隔离实验：仅供刚加载、出图后立即销毁的固定场景使用。交互场景不调用。

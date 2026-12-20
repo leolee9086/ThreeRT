@@ -10,7 +10,7 @@
 use super::*;
 
 /// The exposure settings as live.wgsl's passes read them (`LiveParams::ae`, `ae2`, `ae3`.xy = `speed`, `lx`).
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ExposureSettings {
     /// Auto exposure's metering: low / high fraction of the histogram, its log2 luminance min / max.
     pub(super) ae: [f32; 4],

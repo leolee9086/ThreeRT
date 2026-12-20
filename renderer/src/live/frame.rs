@@ -897,7 +897,6 @@ impl LiveCore {
             cur: cam.uniform(aspect),
             prev: self.prev_cam.uniform(aspect),
             size: [w, h, self.frame, (self.reset || cut || reconstruction.history_free()) as u32],
-            misc: [self.view.exposure, cap, self.vignette, b.on as u32 as f32],
             misc2: [1.0, SAMPLE_CEILING, shutter, spp.max(1) as f32],
             mode: [
                 self.view_mode, self.reconstructor.white_units() as u32,
@@ -905,16 +904,8 @@ impl LiveCore {
                 (self.path_film || reconstruction.raw_signal()) as u32,
             ],
             post: self.post,
-            ae: self.view.exposure_settings.ae,
-            ae2: self.view.exposure_settings.ae2,
             ae3: [self.view.exposure_settings.speed[0], self.view.exposure_settings.speed[1], self.frame_dt.clamp(1.0 / 240.0, 0.25), (self.reset || self.frame == 0 || exposure_snap()) as u32 as f32],
-            lx: self.view.exposure_settings.lx,
             isz: [iw, ih, self.prev_isz.0, self.prev_isz.1],
-            bl: [b.level[0], b.level[1], b.level[2], b.level[3]],
-            bl2: [b.level[4], b.level[5], if b.has_wide() { b.radius as f32 } else { 0.0 }, b.fine],
-            bw: [[b.wide[0][0], b.wide[0][1], b.wide[1][0], b.wide[1][1]], [b.wide[2][0], b.wide[2][1], b.wide[3][0], b.wide[3][1]], [b.wide[4][0], b.wide[4][1], b.wide[5][0], b.wide[5][1]]],
-            lb: [b.base_level[0], b.base_level[1], b.base_level[2], b.base_level[3]],
-            lb2: [b.base_level[4], b.base_level[5], b.base_wide[0], b.base_wide[1]],
             dof: dof_params(self.view.dof.as_ref(), cam.tan_half_fov, w, h),
             jit: [jitter.0, jitter.1, guide_jitter.0, guide_jitter.1],
             state: [1 - self.frame % 2, decoupled as u32, media as u32, (decoupled && self.prev_decoupled) as u32],
@@ -922,6 +913,8 @@ impl LiveCore {
             lens: self.lens,
             lens2: self.lens2,
             lens3: self.lens3,
+            strip: [0, 0, h, 0],
+            ..LiveParams::optics(b, self.view.exposure, self.view.exposure_settings, cap, self.vignette)
         };
         g.queue.write_buffer(&self.targets.params, 0, bytemuck::bytes_of(&lp));
         // Custom WGSL post passes (`PostFunction`): prepared only when the scene binds active shaders in lit view.

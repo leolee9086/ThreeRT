@@ -40,6 +40,7 @@ struct LiveParams {
     lens2: vec4<f32>,  // lens flare chroma shift, lens dirt intensity (0 = off), lens dirt UV scale, -
     lens3: vec4<f32>,  // lens dirt linear RGB tint, -
     film: vec4<u32>, // output origin xy, full output extent zw
+    strip: vec4<u32>, // fa 起始行、输出起始行、结束行（不含）、保留
 };
 // (`Pixel`, a sample of the trace: records.wgsl, a part of this module. normal.w: `medium_tr`, `medium_share`.)
 

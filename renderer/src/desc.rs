@@ -98,7 +98,7 @@ impl Exposure {
     }
 }
 
-#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Dof {
     pub focus_distance: f32,
@@ -342,7 +342,7 @@ pub struct Preset {
 /// with the same settings there. The presets also carry a `tonemapper` block (Unreal's Film slope / toe / shoulder /
 /// clips) for the comparison scripts in ue5/: the renderer's tone curve (`post::ToneCurve`) is fitted to the look
 /// those values give and reads none of them.
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PostPreset {
     pub color_grading: ColorGrading,
@@ -378,7 +378,7 @@ pub struct PostPreset {
 }
 
 /// Camera lens flare settings (`post::lens_flare_at` and live.wgsl `post`).
-#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(from = "LensFlareIn")]
 pub struct LensFlare {
     /// Scale of the flare added to exposed radiance (0 = off).
@@ -433,7 +433,7 @@ impl From<LensFlareIn> for LensFlare {
 }
 
 /// Camera lens dirt settings (`post::lens_dirt_mask` and live.wgsl `post`).
-#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(from = "LensDirtIn")]
 pub struct LensDirt {
     /// Scale of the bloom-lit dirt mask added to exposed radiance (0 = off).
@@ -483,7 +483,7 @@ impl From<LensDirtIn> for LensDirt {
 
 /// One custom WGSL post-processing function binding (`PostFunction` in `@threert/scene`): its name and packed
 /// parameter floats (up to 32 floats = 8 vec4).
-#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PostShaderRef {
     pub id: String,
@@ -491,7 +491,7 @@ pub struct PostShaderRef {
     pub params: Vec<f32>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MotionBlur {
     /// The shutter as a fraction of the frame time (0 = off).
@@ -509,7 +509,7 @@ impl Default for MotionBlur {
 }
 
 /// Local exposure (`post::local_exposure_factor`): all three of the first at 1 = off.
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LocalExposure {
     /// Scale of the base layer's distance above / below middle grey (< 1 compresses highlights / lifts shadows).
@@ -530,7 +530,7 @@ impl Default for LocalExposure {
 }
 
 /// Colour grading, on scene-linear colour before the tone curve (`post::Tonemapper`).
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ColorGrading {
     /// Gamut expansion (0 = none, 1 = the presets' look): bright saturated colours are pushed beyond sRGB's gamut
@@ -559,7 +559,7 @@ pub struct ColorGrading {
 }
 
 /// A scalar or RGB grading value.
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(from = "RgbIn")]
 pub struct Rgb(pub [f32; 3]);
 
@@ -592,7 +592,7 @@ fn blue() -> f32 {
 }
 
 /// Bloom (`post::BloomPlan`): a sum of Gaussian blurs of the picture, added to it.
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Bloom {
     /// Scale of the whole glow (0 = off).
@@ -606,7 +606,7 @@ pub struct Bloom {
 }
 
 /// Auto exposure's metering (`post::exposure_scale`).
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoExposure {
     /// The percentiles of the luminance histogram between which the average is taken.

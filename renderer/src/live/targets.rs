@@ -140,51 +140,18 @@ impl Passes {
     }
 }
 
-/// The view's targets: every buffer that follows its size (the trace's samples, what the kernel leaves the passes,
-/// the passes' own, the output), the radiance cache, the passes' parameters and tone-map table, and the bind groups
-/// over them. A scene reload leaves them; another size makes the ones that follow it again (`resize`).
-pub struct Targets {
-    /// 储备池记录的是当时抖动射线上的距离，反投影时必须配对同一采样点。
-    pub(super) reservoir_jitter: [f32; 2],
-    pub(super) params: wgpu::Buffer,
-    /// The trace's samples, a `Pixel` a pixel (`gpu::Uploaded::accum` is a handle of it, for the scene's bind group).
-    pub(super) accum: wgpu::Buffer,
-    /// The passes' own buffers (`layout::RESOURCES`' `Own`), by binding: what each holds and when is live.wgsl's
-    /// table ("The live passes' buffers").
-    pub(super) bufs: Vec<(u32, Buf)>,
-    /// The output (`out_px`: sRGB BGRA8 a pixel), what the hosts draw.
-    pub out: wgpu::Buffer,
-    /// The kernel's group 1 (`gpu::KernelBufs`): the radiance cache, and what the passes here read of
-    /// a trace: the specular-lobe rays (`refl`), motion vectors per traced pixel (pathtrace.wgsl `motion_out`) and the
-    /// deterministic direct light per traced pixel (`direct_out`).
-    pub kernel: gpu::KernelBufs,
-    /// Translucent particles per traced pixel (`gpu::Gpu::translucent_low`): made for the first scene that draws them.
-    pub(super) translucent_low: Option<wgpu::Buffer>,
+/// 视口和冻结线性成片使用相同的 LUT、遮罩和采样器。
+pub(super) struct Optics {
     pub(super) lut_tex: wgpu::Texture,
     pub(super) lut_view: wgpu::TextureView,
     pub(super) sampler: wgpu::Sampler,
     pub(super) _dirt_tex: wgpu::Texture,
     pub(super) dirt_view: wgpu::TextureView,
     pub(super) dirt_sampler: wgpu::Sampler,
-    /// The bind group of each pass, in `Passes::pipes`' order.
-    pub(super) bgs: Vec<wgpu::BindGroup>,
-    size: (u32, u32),
-    /// The direct light's buffer, in outputs of vec4s (`kernel_bytes`).
-    pub(super) direct: u64,
 }
 
-/// What a view of `w` x `h` holds of each of the kernel's buffers that follow its size, bytes (`gpu::VIEW_BUFFERS`).
-/// `direct`: the direct light's buffer in outputs of vec4s: 1, the traced pixels' direct light alone; 3 with the
-/// output grid's guides after it (two vec4s an output pixel: pathtrace.wgsl `guide_at`), 4 with a medium's record a
-/// traced pixel after those (`seen_medium_at`).
-fn kernel_bytes(w: u32, h: u32, direct: u64) -> [u64; 5] {
-    let n = (w * h) as u64;
-    [n * 32, n * 16, n * 16 * direct, layout::light_lists(w, h) as u64 * 16, n * 32]
-}
-
-impl Targets {
-    /// For a view of `w` x `h` and a radiance cache of `cache` entries.
-    pub(super) fn new(g: &gpu::Gpu, passes: &Passes, w: u32, h: u32, lut: &[u16], cache: u64) -> Targets {
+impl Optics {
+    pub(super) fn new(g: &gpu::Gpu, lut: &[u16]) -> Self {
         let d = &g.device;
         let lut_tex = d.create_texture(&wgpu::TextureDescriptor {
             label: Some("tonemap lut"),
@@ -219,16 +186,7 @@ impl Targets {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ds * 4), rows_per_image: Some(ds) },
             wgpu::Extent3d { width: ds, height: ds, depth_or_array_layers: 1 },
         );
-        let (bufs, out) = Self::own(d, w, h);
-        let mut t = Targets {
-            reservoir_jitter: [0.5; 2],
-            params: d.create_buffer(&wgpu::BufferDescriptor { label: Some("live params"), size: std::mem::size_of::<LiveParams>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
-            accum: g.accum_buffer(w, h),
-            bufs,
-            out,
-            kernel: gpu::KernelBufs::new(d, g.merged, g.guard_room(), g.is_native_tier(), cache, kernel_bytes(w, h, 1)),
-            direct: 1,
-            translucent_low: None,
+        Self {
             lut_view: lut_tex.create_view(&Default::default()),
             lut_tex,
             sampler: d.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }),
@@ -241,6 +199,84 @@ impl Targets {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
+        }
+    }
+
+    pub(super) fn bind(&self, resource: layout::Res) -> wgpu::BindingResource<'_> {
+        match resource {
+            layout::Res::Lut => wgpu::BindingResource::TextureView(&self.lut_view),
+            layout::Res::LutSampler => wgpu::BindingResource::Sampler(&self.sampler),
+            layout::Res::DirtTex => wgpu::BindingResource::TextureView(&self.dirt_view),
+            layout::Res::DirtSampler => wgpu::BindingResource::Sampler(&self.dirt_sampler),
+            _ => unreachable!("not a display texture"),
+        }
+    }
+}
+
+/// 屏幕缓冲可按条带分配；四分之一亮度网格和辉光金字塔始终按全图分配。
+pub(super) fn own_bytes(b: &layout::Binding, pixels: u64, w: u32, h: u32) -> Option<u64> {
+    let layout::Res::Own(count) = layout::resource(b) else { return None };
+    let layout::Kind::Storage { stride, len, .. } = b.kind else { unreachable!("layout::check") };
+    Some(stride * match count {
+        layout::Count::Pixels(k) => k * pixels,
+        layout::Count::Quarter => u64::from(w.div_ceil(4)) * u64::from(h.div_ceil(4)),
+        layout::Count::Bloom => post::bloom_texels(w, h),
+        layout::Count::Declared => len,
+    })
+}
+
+/// The view's targets: every buffer that follows its size (the trace's samples, what the kernel leaves the passes,
+/// the passes' own, the output), the radiance cache, the passes' parameters and tone-map table, and the bind groups
+/// over them. A scene reload leaves them; another size makes the ones that follow it again (`resize`).
+pub struct Targets {
+    /// 储备池记录的是当时抖动射线上的距离，反投影时必须配对同一采样点。
+    pub(super) reservoir_jitter: [f32; 2],
+    pub(super) params: wgpu::Buffer,
+    /// The trace's samples, a `Pixel` a pixel (`gpu::Uploaded::accum` is a handle of it, for the scene's bind group).
+    pub(super) accum: wgpu::Buffer,
+    /// The passes' own buffers (`layout::RESOURCES`' `Own`), by binding: what each holds and when is live.wgsl's
+    /// table ("The live passes' buffers").
+    pub(super) bufs: Vec<(u32, Buf)>,
+    /// The output (`out_px`: sRGB BGRA8 a pixel), what the hosts draw.
+    pub out: wgpu::Buffer,
+    /// The kernel's group 1 (`gpu::KernelBufs`): the radiance cache, and what the passes here read of
+    /// a trace: the specular-lobe rays (`refl`), motion vectors per traced pixel (pathtrace.wgsl `motion_out`) and the
+    /// deterministic direct light per traced pixel (`direct_out`).
+    pub kernel: gpu::KernelBufs,
+    /// Translucent particles per traced pixel (`gpu::Gpu::translucent_low`): made for the first scene that draws them.
+    pub(super) translucent_low: Option<wgpu::Buffer>,
+    pub(super) optics: Optics,
+    /// The bind group of each pass, in `Passes::pipes`' order.
+    pub(super) bgs: Vec<wgpu::BindGroup>,
+    size: (u32, u32),
+    /// The direct light's buffer, in outputs of vec4s (`kernel_bytes`).
+    pub(super) direct: u64,
+}
+
+/// What a view of `w` x `h` holds of each of the kernel's buffers that follow its size, bytes (`gpu::VIEW_BUFFERS`).
+/// `direct`: the direct light's buffer in outputs of vec4s: 1, the traced pixels' direct light alone; 3 with the
+/// output grid's guides after it (two vec4s an output pixel: pathtrace.wgsl `guide_at`), 4 with a medium's record a
+/// traced pixel after those (`seen_medium_at`).
+fn kernel_bytes(w: u32, h: u32, direct: u64) -> [u64; 5] {
+    let n = (w * h) as u64;
+    [n * 32, n * 16, n * 16 * direct, layout::light_lists(w, h) as u64 * 16, n * 32]
+}
+
+impl Targets {
+    /// For a view of `w` x `h` and a radiance cache of `cache` entries.
+    pub(super) fn new(g: &gpu::Gpu, passes: &Passes, w: u32, h: u32, lut: &[u16], cache: u64) -> Targets {
+        let d = &g.device;
+        let (bufs, out) = Self::own(d, w, h);
+        let mut t = Targets {
+            reservoir_jitter: [0.5; 2],
+            params: d.create_buffer(&wgpu::BufferDescriptor { label: Some("live params"), size: std::mem::size_of::<LiveParams>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+            accum: g.accum_buffer(w, h),
+            bufs,
+            out,
+            kernel: gpu::KernelBufs::new(d, g.merged, g.guard_room(), g.is_native_tier(), cache, kernel_bytes(w, h, 1)),
+            direct: 1,
+            translucent_low: None,
+            optics: Optics::new(g, lut),
             bgs: vec![],
             size: (w, h),
         };
@@ -289,20 +325,11 @@ impl Targets {
     fn own(d: &wgpu::Device, w: u32, h: u32) -> (Vec<(u32, Buf)>, wgpu::Buffer) {
         let n = (w * h) as u64;
         let sb = |label: &str, bytes: u64| d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let quarter = (w.div_ceil(4) * h.div_ceil(4)) as u64;
-        let bloom_texels = post::bloom_texels(w, h);
         let bufs: Vec<(u32, Buf)> = layout::BINDINGS
             .iter()
             .filter_map(|b| {
-                let layout::Res::Own(count) = layout::resource(b) else { return None };
-                let layout::Kind::Storage { stride, len, .. } = b.kind else { unreachable!("layout::check") };
-                let elements = match count {
-                    layout::Count::Pixels(k) => k * n,
-                    layout::Count::Quarter => quarter,
-                    layout::Count::Bloom => bloom_texels,
-                    layout::Count::Declared => len,
-                };
-                Some((b.binding, Buf::whole(sb(b.name, elements * stride))))
+                let bytes = own_bytes(b, n, w, h)?;
+                Some((b.binding, Buf::whole(sb(b.name, bytes))))
             })
             .collect();
         let out = bufs.iter().find(|b| b.0 == layout::binding("out_px").binding).expect("out_px").1.buffer.clone();
@@ -337,10 +364,7 @@ impl Targets {
             let resource = match layout::resource(b) {
                 layout::Res::Params => self.params.as_entire_binding(),
                 layout::Res::Samples => self.accum.as_entire_binding(),
-                layout::Res::Lut => wgpu::BindingResource::TextureView(&self.lut_view),
-                layout::Res::LutSampler => wgpu::BindingResource::Sampler(&self.sampler),
-                layout::Res::DirtTex => wgpu::BindingResource::TextureView(&self.dirt_view),
-                layout::Res::DirtSampler => wgpu::BindingResource::Sampler(&self.dirt_sampler),
+                r @ (layout::Res::Lut | layout::Res::LutSampler | layout::Res::DirtTex | layout::Res::DirtSampler) => self.optics.bind(r),
                 _ => self.buf_at(b).binding(),
             };
             wgpu::BindGroupEntry { binding: b.binding, resource }

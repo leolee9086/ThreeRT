@@ -36,14 +36,15 @@ fn bloom_share(exposed: f32) -> f32 {
 var<workgroup> ae_loc: array<atomic<u32>, 128>;
 
 @compute @workgroup_size(8, 8, 1)
-fn lum_down(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn lum_down(@builtin(global_invocation_id) local_id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let gid = local_id + vec3<u32>(0u, L.strip.y / 4u, 0u);
     let auto_ae = L.ae2.w > 0.5;
     if (auto_ae) {
         atomicStore(&ae_loc[li], 0u);
         atomicStore(&ae_loc[AE_BINS + li], 0u);
         workgroupBarrier();
     }
-    let in_bounds = gid.x < qw() && gid.y < qh();
+    let in_bounds = gid.x < qw() && gid.y < (L.strip.z + 3u) / 4u;
     if (!in_bounds && !auto_ae) { return; }
     if (in_bounds) {
         let e = metering_exposure();
@@ -52,7 +53,7 @@ fn lum_down(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoca
         var n = 0.0;
         for (var y = gid.y * 4u; y < min(gid.y * 4u + 4u, L.size.y); y++) {
             for (var x = gid.x * 4u; x < min(gid.x * 4u + 4u, L.size.x); x++) {
-                let c = finite_or_zero(max(fa[y * L.size.x + x].rgb, vec3<f32>(0.0)));
+                let c = finite_or_zero(max(fa[(y - L.strip.x) * L.size.x + x].rgb, vec3<f32>(0.0)));
                 let l = lum(c);
                 glow += c * bloom_share(l * e);
                 sum += l;
@@ -146,6 +147,8 @@ fn exposure(@builtin(local_invocation_id) lid: vec3<u32>) {
         if (far <= speed) { rest *= exp(-(speed - linear) / AE_EASE); }
         e = goal * exp2(sign(d) * rest);
     }
+    // 冻结本帧用于辉光阈值的前曝光。显示使用更新后的值，两者可能不同。
+    ae_state[1] = vec4<f32>(metering_exposure(), 0.0, 0.0, 1.0);
     ae_state[0] = vec4<f32>(e, goal, avg_log, 1.0);
     for (var b = 0u; b < 2u * AE_BINS; b++) { atomicStore(&ae_bins[b], 0u); }
 }
@@ -668,8 +671,9 @@ fn image_bilinear(p: vec2<f32>) -> vec3<f32> {
     let hi = vec2<i32>(i32(L.size.x) - 1, i32(L.size.y) - 1);
     let p0 = vec2<i32>(floor(p));
     let f = p - floor(p);
-    let a = clamp(p0, vec2<i32>(0), hi);
-    let b = clamp(p0 + 1, vec2<i32>(0), hi);
+    let origin = vec2<i32>(0, i32(L.strip.x));
+    let a = clamp(p0, vec2<i32>(0), hi) - origin;
+    let b = clamp(p0 + 1, vec2<i32>(0), hi) - origin;
     let W = i32(L.size.x);
     return mix(mix(fa[a.y * W + a.x].rgb, fa[a.y * W + b.x].rgb, f.x), mix(fa[b.y * W + a.x].rgb, fa[b.y * W + b.x].rgb, f.x), f.y);
 }
@@ -679,18 +683,20 @@ fn image_bilinear(p: vec2<f32>) -> vec3<f32> {
 // grading and the tone curve (the `lut` texture, live/targets.rs `tonemap_lut`: sRGB-encoded display values by the
 // log2 of the exposed linear colour, trilinear), film grain, 8-bit output (BGRA in memory) into `out_px`.
 @compute @workgroup_size(8, 8, 1)
-fn post(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn post(@builtin(global_invocation_id) local_id: vec3<u32>) {
+    // 仅缓冲地址是局部的。所有光学采样、暗角和颗粒仍使用全图坐标。
+    let gid = local_id + vec3<u32>(0u, L.strip.y, 0u);
     let w = L.size.x;
     let h = L.size.y;
-    if (gid.x >= w || gid.y >= h) { return; }
-    let i = gid.y * w + gid.x;
+    if (gid.x >= w || gid.y >= L.strip.z) { return; }
+    let i = local_id.y * w + gid.x;
     let mode = L.mode.x;
     // (The view modes that show a buffer as it is are `view_raw`'s picture.)
     if (mode == 1u || mode == 2u || mode == 5u) { return; }
     let e = exposure_scale();
     let centre = vec2<f32>(f32(w), f32(h)) * 0.5;
     let at = vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5 - centre;
-    var c = fa[i].rgb;
+    var c = fa[(gid.y - L.strip.x) * w + gid.x].rgb;
     if (L.post.x > 0.0) {
         let k = L.post.x * FRINGE;
         c = vec3<f32>(image_bilinear(centre + at * (1.0 - k) - 0.5).r, c.g, image_bilinear(centre + at * (1.0 + k) - 0.5).b);
@@ -721,7 +727,7 @@ fn post(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var k = 0; k < 5; k++) {
             let x = u32(clamp(i32(gid.x) + select(0, k * 2 - 1, k < 2), 0, i32(w) - 1));
             let y = u32(clamp(i32(gid.y) + select(0, k * 2 - 5, k > 1 && k < 4), 0, i32(h) - 1));
-            let t = finite_or_zero(max(fa[y * w + x].rgb, vec3<f32>(0.0)));
+            let t = finite_or_zero(max(fa[(y - L.strip.x) * w + x].rgb, vec3<f32>(0.0)));
             s += t * bloom_share(lum(t) * e);
         }
         c += s * (0.2 * L.bl2.w * e);
