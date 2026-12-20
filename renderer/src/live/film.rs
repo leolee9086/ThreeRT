@@ -178,7 +178,7 @@ pub struct NativeEpoch {
     start: u32,
     previous: Option<NativeHistory>,
     swap: Option<Store>,
-    linear: File,
+    linear: Option<File>,
     staging: Option<wgpu::Buffer>,
     reuse: Option<Reuse>,
     jitter: Option<[f32; 2]>,
@@ -326,6 +326,51 @@ impl NativeEpoch {
         linear: File,
         swap: Option<File>,
     ) -> Result<Self> {
+        Self::begin(
+            core,
+            full,
+            edge,
+            samples,
+            reverse,
+            previous,
+            Some(linear),
+            swap,
+        )
+    }
+
+    /// 没有成片消费者时只产生下一段需要的历史，不创建或回读中间底片。
+    pub fn history_only(
+        core: &LiveCore,
+        full: [u32; 2],
+        edge: u32,
+        samples: u32,
+        reverse: bool,
+        previous: Option<NativeHistory>,
+        swap: File,
+    ) -> Result<Self> {
+        Self::begin(
+            core,
+            full,
+            edge,
+            samples,
+            reverse,
+            previous,
+            None,
+            Some(swap),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        core: &LiveCore,
+        full: [u32; 2],
+        edge: u32,
+        samples: u32,
+        reverse: bool,
+        previous: Option<NativeHistory>,
+        linear: Option<File>,
+        swap: Option<File>,
+    ) -> Result<Self> {
         core.validate_native_film()?;
         ensure!(
             full.into_iter().all(|s| s > 0 && s <= (1 << 24))
@@ -442,7 +487,7 @@ impl NativeEpoch {
         };
         t.save(
             reuse,
-            &mut self.linear,
+            self.linear.as_mut(),
             self.swap.as_mut(),
             &mut self.staging,
         )?;
@@ -454,6 +499,17 @@ impl NativeEpoch {
 
     /// Consume the builder. Only an entirely rendered epoch can become a version.
     pub fn seal(self) -> Result<(File, Option<NativeHistory>)> {
+        let (linear, history) = self.finish()?;
+        Ok((linear.context("纯历史段不能发布成片")?, history))
+    }
+
+    /// 与完整发布共用封存条件。不能把半段的写入当作可读历史。
+    pub fn seal_history(self) -> Result<NativeHistory> {
+        ensure!(self.linear.is_none(), "成片段需要封存底片");
+        self.finish()?.1.context("缺少下一段的时域历史")
+    }
+
+    fn finish(self) -> Result<(Option<File>, Option<NativeHistory>)> {
         ensure!(self.completed == self.plan.len(), "不能发布未完成的全幅");
         let reuse = self.reuse.context("empty native epoch")?;
         let jitter = self.jitter.context("missing native sample position")?;
@@ -599,7 +655,26 @@ mod tests {
         let exposure = core.display_exposure()?;
         let profile = core.display_profile().clone();
         eprintln!("sensor={full:?} lights={lights} exposure={exposure:?}");
+        // 交换前取消，不得封存一个零覆盖的历史代。
+        let empty = NativeEpoch::history_only(&core, full, edges[0], 1, false, None, scratch()?)?;
+        assert!(empty.seal_history().is_err());
         let mut run = |edge, frames, reverse, prev, keep: bool| -> Result<_> {
+            if keep && reverse {
+                let mut epoch = NativeEpoch::history_only(
+                    &core,
+                    full,
+                    edge,
+                    frames,
+                    reverse,
+                    prev,
+                    scratch()?,
+                )?;
+                while !epoch.step(&mut core)? {}
+                assert_eq!(epoch.stats.linear_bytes, 0);
+                let history = epoch.seal_history()?;
+                assert_eq!(history.reuse.lists, lights > 0);
+                return Ok((Vec::new(), Some(history)));
+            }
             let mut epoch = NativeEpoch::new(
                 &core,
                 full,

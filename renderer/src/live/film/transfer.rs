@@ -96,11 +96,11 @@ impl<'a> Transfer<'a> {
     pub(super) fn save(
         &mut self,
         reuse: Reuse,
-        linear: &mut File,
+        mut linear: Option<&mut File>,
         mut history: Option<&mut Store>,
         staging: &mut Option<wgpu::Buffer>,
     ) -> Result<()> {
-        let layers = std::iter::once(Layer::Linear).chain(
+        let layers = linear.is_some().then_some(Layer::Linear).into_iter().chain(
             history
                 .is_some()
                 .then_some(reuse)
@@ -157,6 +157,7 @@ impl<'a> Transfer<'a> {
                 let io = Instant::now();
                 for &(p, first, count, start) in &chunks {
                     if matches!(p.layer, Layer::Linear) {
+                        let linear = linear.as_deref_mut().context("missing linear writer")?;
                         let [x, y] = p.rect.at;
                         let disk =
                             (u64::from(y) + first) * p.stride + u64::from(x) * p.layer.bytes();
