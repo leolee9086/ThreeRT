@@ -846,6 +846,20 @@ impl super::Device {
         &self.shared.instance
     }
 
+    /// Uncommitted driver budget on the largest device-local heap, in bytes.
+    /// This is a snapshot, not a reservation. Never add distinct heaps or treat
+    /// an unavailable/disabled VK_EXT_memory_budget as free physical memory.
+    pub fn local_memory_headroom(&self) -> Option<u64> {
+        let props = self.get_memory_properties()?;
+        let (i, _) = props
+            .heaps()
+            .iter()
+            .enumerate()
+            .filter(|(_, heap)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|(_, heap)| heap.size)?;
+        Some(props.heap_budget()[i].saturating_sub(props.heap_usage()[i]))
+    }
+
     fn get_memory_properties(&self) -> Option<MemoryProperties> {
         if !self
             .shared

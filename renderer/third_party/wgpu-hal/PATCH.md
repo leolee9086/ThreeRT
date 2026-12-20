@@ -1,8 +1,12 @@
 # wgpu-hal 30.0.1, patched for ThreeRT
 
-This is `wgpu-hal 30.0.1` from crates.io (MIT OR Apache-2.0, licenses beside this file) with one addition:
+This is `wgpu-hal 30.0.1` from crates.io (MIT OR Apache-2.0, licenses beside this file) with two additions:
 **hardware display-compositor timed presentation (`Surface::supports_timed_present` and `Queue::present_after`)**, paired
 with `third_party/wgpu-core` and `third_party/wgpu` through `[patch.crates-io]` in `renderer/Cargo.toml`.
+
+The Vulkan device also exposes `local_memory_headroom()` for native film scheduling. It only reads the
+existing `VK_EXT_memory_budget` snapshot on the largest local heap. Unsupported or driver-disabled
+extensions return `None`; no thresholds, allocation policy, feature flags or native handles change.
 
 ## Why
 
