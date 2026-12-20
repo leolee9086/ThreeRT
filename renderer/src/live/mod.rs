@@ -103,6 +103,8 @@ pub struct SceneFrame<'a> {
     pub automatic: bool,
     pub size: [u32; 2],
     pub trace_size: [u32; 2],
+    /// 内建重建临时回退仅供交互显示，不能冒充外部重建器的成片。
+    pub reconstruction_failed: bool,
     pub reset: bool,
 }
 pub use reconstruction::{JointGuides, JointProvider, Method, Prepared, Reconstruction, ReconstructionFrame, ReconstructionSize, ReconstructionStatus, Skip, UpscaleProvider};

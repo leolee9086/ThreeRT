@@ -1157,6 +1157,7 @@ impl LiveCore {
             radiance: self.targets.buf("fa").binding(), motion: self.targets.buf("sample_vel").binding(),
             auto_exposure: self.targets.buf("ae_state").binding(),
             exposure: self.view.exposure, automatic: self.view.exposure_settings.ae2[3] > 0.5,
+            reconstruction_failed: provider_failed,
             size: [w,h], trace_size: [iw,ih], reset: self.reset || cut || provider_failed || self.frame == 0,
         });
         let done = g.queue.submit(before_post.into_iter().flatten().chain(before_present.into_iter().flatten()).chain([e.finish()]));
