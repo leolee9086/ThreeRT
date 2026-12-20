@@ -7,6 +7,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::time::Instant;
 
+mod plan;
+use plan::Plan;
 mod stats;
 use stats::{ms, Stats};
 
@@ -33,30 +35,6 @@ struct NativeWindow {
 }
 
 impl NativeWindow {
-    fn new(full: [u32; 2], edge: u32, index: u32, frames: u32) -> Self {
-        let cols = full[0].div_ceil(edge);
-        let at = [index % cols * edge, index / cols * edge];
-        let size = std::array::from_fn(|i| edge.min(full[i] - at[i]));
-        let halo = SPATIAL + TEMPORAL * frames;
-        // Keep the same working allocation for odd edges and short final pages.
-        // Both the furthest valid origin and every other origin must preserve
-        // the 8x8 lattice. Never extend beyond the physical sensor.
-        let work_size = full.map(|n| {
-            let slack = n.saturating_sub(edge.saturating_add(halo * 2 + 7));
-            n - (slack & !7)
-        });
-        let origin =
-            std::array::from_fn(|i| (at[i].saturating_sub(halo) & !7).min(full[i] - work_size[i]));
-        Self {
-            full,
-            center: Rect { at, size },
-            work: Rect {
-                at: origin,
-                size: work_size,
-            },
-        }
-    }
-
     // An offset grid cell is owned by the center containing its first physical
     // pixel. At a read boundary include even a partial cell on either side.
     fn region(&self, lists: bool, done: u32, save: bool) -> Region {
@@ -292,9 +270,8 @@ pub struct NativeHistory {
 /// For cancellation or failure discard this object and call `end_film_window`.
 pub struct NativeEpoch {
     full: [u32; 2],
-    edge: u32,
+    plan: Plan,
     reverse: bool,
-    pages: u32,
     completed: u32,
     samples: u32,
     cursor: u32,
@@ -473,12 +450,11 @@ impl NativeEpoch {
             start.checked_add(samples).is_some(),
             "native sample sequence overflow"
         );
-        let pages = full[0].div_ceil(edge) * full[1].div_ceil(edge);
+        let cores = full[0].div_ceil(edge) * full[1].div_ceil(edge);
         Ok(Self {
             full,
-            edge,
+            plan: Plan::new(full, edge, samples),
             reverse,
-            pages,
             completed: 0,
             samples,
             cursor: 0,
@@ -490,14 +466,14 @@ impl NativeEpoch {
             jitter: None,
             camera: core.cam,
             time: core.time,
-            stats: Stats::new(pages, core.frame),
+            stats: Stats::new(cores, core.frame),
         })
     }
 
     pub fn progress(&self) -> (u64, u64) {
         (
             u64::from(self.completed) * u64::from(self.samples) + u64::from(self.cursor),
-            u64::from(self.pages) * u64::from(self.samples),
+            u64::from(self.plan.len()) * u64::from(self.samples),
         )
     }
 
@@ -505,19 +481,14 @@ impl NativeEpoch {
     /// `true` means every center is committed, not just the currently visible page.
     pub fn step(&mut self, core: &mut LiveCore) -> Result<bool> {
         ensure!(
-            self.completed < self.pages && self.cursor < self.samples,
+            self.completed < self.plan.len() && self.cursor < self.samples,
             "native epoch already sealed or interrupted"
         );
         ensure!(
             self.camera == core.cam && self.time == core.time,
             "分页期间机位或场景时间发生变化"
         );
-        let page = if self.reverse {
-            self.pages - 1 - self.completed
-        } else {
-            self.completed
-        };
-        let window = NativeWindow::new(self.full, self.edge, page, self.samples);
+        let window = self.plan.window(self.completed, self.reverse);
         if self.cursor == 0 {
             self.stats.window(window, self.samples);
             let load = Instant::now();
@@ -574,12 +545,12 @@ impl NativeEpoch {
         self.stats.save_ms += ms(save);
         self.completed += 1;
         self.cursor = 0;
-        Ok(self.completed == self.pages)
+        Ok(self.completed == self.plan.len())
     }
 
     /// Consume the builder. Only an entirely rendered epoch can become a version.
     pub fn seal(self) -> Result<(File, Option<NativeHistory>)> {
-        ensure!(self.completed == self.pages, "不能发布未完成的全幅");
+        ensure!(self.completed == self.plan.len(), "不能发布未完成的全幅");
         let reuse = self.reuse.context("empty native epoch")?;
         let jitter = self.jitter.context("missing native sample position")?;
         if self.stats.enabled {
@@ -613,14 +584,17 @@ mod tests {
             ([1u32, 1u32], 5),
             ([513, 319], 123),
             ([1702, 785], 701),
+            ([3840, 2160], 960),
+            ([2049, 2048], 960),
+            ([523, 455], 7),
             ([20480, 11520], 1023),
         ] {
-            let pages = full[0].div_ceil(edge) * full[1].div_ceil(edge);
+            let plan = Plan::new(full, edge, 3);
             for done in 1..=64 {
                 let (dx, dy) = frame::light_tile_offset(done - 1);
                 let mut rows = [0, 0];
-                for index in 0..pages {
-                    let win = NativeWindow::new(full, edge, index, 3);
+                for index in 0..plan.len() {
+                    let win = plan.window(index, false);
                     let r = win.region(true, done, true);
                     let read = win.region(true, done, false);
                     for i in 0..2 {
