@@ -7,6 +7,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::time::Instant;
 
+mod history;
+use history::Store;
 mod plan;
 use plan::Plan;
 mod stats;
@@ -88,7 +90,7 @@ struct Reuse {
     lists: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Layer {
     Screen(&'static str, u64),
     Reservoir(u64),
@@ -154,7 +156,7 @@ impl Reuse {
 
 /// A sealed epoch may be used as input, but never as its own output.
 pub struct NativeHistory {
-    file: File,
+    store: Store,
     full: [u32; 2],
     frames: u32,
     reuse: Reuse,
@@ -175,7 +177,7 @@ pub struct NativeEpoch {
     cursor: u32,
     start: u32,
     previous: Option<NativeHistory>,
-    swap: Option<File>,
+    swap: Option<Store>,
     linear: File,
     staging: Option<wgpu::Buffer>,
     reuse: Option<Reuse>,
@@ -359,7 +361,7 @@ impl NativeEpoch {
             cursor: 0,
             start,
             previous,
-            swap,
+            swap: swap.map(Store::new),
             linear,
             reuse: None,
             jitter: None,
@@ -463,8 +465,8 @@ impl NativeEpoch {
                 serde_json::to_string(&self.stats)?
             );
         }
-        let history = self.swap.map(|file| NativeHistory {
-            file,
+        let history = self.swap.map(|store| NativeHistory {
+            store,
             full: self.full,
             frames: self.start + self.samples,
             reuse,
@@ -524,7 +526,7 @@ mod tests {
     }
 
     // Temporary anonymous storage, no fixture data or Cargo feature required.
-    fn scratch() -> Result<File> {
+    pub(super) fn scratch() -> Result<File> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let path = std::env::temp_dir().join(format!(

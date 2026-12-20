@@ -11,7 +11,7 @@ struct Plane<'a> {
     pitch: u64,
     row: u64,
     rows: u64,
-    disk: u64,
+    rect: Rect,
     stride: u64,
 }
 
@@ -34,7 +34,6 @@ pub(super) struct Transfer<'a> {
 
 impl<'a> Transfer<'a> {
     fn planes(&self, layers: impl Iterator<Item = Layer>, save: bool) -> Result<Vec<Plane<'a>>> {
-        let mut base = 0;
         let mut planes = Vec::with_capacity(layers.size_hint().0);
         for layer in layers {
             let bpp = layer.bytes();
@@ -43,17 +42,6 @@ impl<'a> Transfer<'a> {
             let [x, y] = r.rect.at;
             let [w, h] = r.rect.size;
             let stride = u64::from(r.stride) * bpp;
-            let disk = base + u64::from(y) * stride + u64::from(x) * bpp;
-            let height = self.window.full[1];
-            let rows = if lists {
-                layout::light_tiles(height)
-            } else {
-                height
-            };
-            // 底片是独立文件，不得推移历史的第一个平面。空灯表也要计入平面长度。
-            if !matches!(layer, Layer::Linear) {
-                base += u64::from(rows) * stride;
-            }
             if w == 0 || h == 0 {
                 continue;
             }
@@ -67,7 +55,7 @@ impl<'a> Transfer<'a> {
                 pitch,
                 row: u64::from(w) * bpp,
                 rows: u64::from(h),
-                disk,
+                rect: r.rect,
                 stride,
             };
             ensure!(
@@ -80,22 +68,27 @@ impl<'a> Transfer<'a> {
     }
 
     pub(super) fn restore(&mut self, history: &mut NativeHistory) -> Result<()> {
-        let mut upload = Vec::new();
         for p in self.planes(history.reuse.layers(), false)? {
-            upload.resize(p.span(p.rows) as usize, 0);
+            let len = p.span(p.rows);
+            let mut view = self
+                .core
+                .g
+                .queue
+                .write_buffer_with(
+                    p.buffer,
+                    p.offset,
+                    wgpu::BufferSize::new(len).context("empty history upload")?,
+                )
+                .context("无法分配历史上传页")?;
             let io = Instant::now();
-            for i in 0..p.rows {
-                let pos = (i * p.pitch) as usize;
-                history.file.seek(SeekFrom::Start(p.disk + i * p.stride))?;
-                history
-                    .file
-                    .read_exact(&mut upload[pos..pos + p.row as usize])?;
-            }
+            history
+                .store
+                .gather(p.layer, p.rect, p.pitch, self.stats, |start, src| {
+                    view.slice(start..start + src.len()).copy_from_slice(src);
+                })?;
             self.stats.read_ms += ms(io);
-            self.stats.reads += p.rows;
             self.stats.read_bytes += p.bytes();
-            self.stats.upload_bytes += p.span(p.rows);
-            self.core.g.queue.write_buffer(p.buffer, p.offset, &upload);
+            self.stats.upload_bytes += len;
         }
         Ok(())
     }
@@ -104,7 +97,7 @@ impl<'a> Transfer<'a> {
         &mut self,
         reuse: Reuse,
         linear: &mut File,
-        mut history: Option<&mut File>,
+        mut history: Option<&mut Store>,
         staging: &mut Option<wgpu::Buffer>,
     ) -> Result<()> {
         let layers = std::iter::once(Layer::Linear).chain(
@@ -163,19 +156,27 @@ impl<'a> Transfer<'a> {
                 self.stats.map_wait_ms += ms(wait);
                 let io = Instant::now();
                 for &(p, first, count, start) in &chunks {
-                    let dest = if matches!(p.layer, Layer::Linear) {
+                    if matches!(p.layer, Layer::Linear) {
+                        let [x, y] = p.rect.at;
+                        let disk =
+                            (u64::from(y) + first) * p.stride + u64::from(x) * p.layer.bytes();
+                        for i in 0..count {
+                            let pos = (start + i * p.pitch) as usize;
+                            linear.seek(SeekFrom::Start(disk + i * p.stride))?;
+                            linear.write_all(&bytes[pos..pos + p.row as usize])?;
+                        }
                         self.stats.linear_bytes += count * p.row;
-                        &mut *linear
+                        self.stats.writes += count;
                     } else {
+                        let mut rect = p.rect;
+                        rect.at[1] += first as u32;
+                        rect.size[1] = count as u32;
+                        history
+                            .as_deref_mut()
+                            .context("missing history writer")?
+                            .push(p.layer, rect, p.pitch, &bytes[start as usize..], self.stats)?;
                         self.stats.history_bytes += count * p.row;
-                        history.as_deref_mut().context("missing output history")?
-                    };
-                    for i in 0..count {
-                        let pos = (start + i * p.pitch) as usize;
-                        dest.seek(SeekFrom::Start(p.disk + (first + i) * p.stride))?;
-                        dest.write_all(&bytes[pos..pos + p.row as usize])?;
                     }
-                    self.stats.writes += count;
                 }
                 self.stats.write_ms += ms(io);
                 Ok(())
