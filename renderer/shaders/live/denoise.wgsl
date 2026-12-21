@@ -846,6 +846,14 @@ fn static_specular(q: u32, h: vec4<f32>, sample_y: f32, y: f32, a: f32) -> vec2<
     return vec2<f32>(variance, confidence);
 }
 
+// 原生网格的像素中心就是半整数。GPU 可能把同宽相除改为乘倒数，
+// 再与坐标重排，令视线随工作窗行宽变化；时域深度和空间滤波必须用同一个中心。
+fn traced_centre(pixel: vec2<u32>) -> vec2<f32> {
+    let centre = vec2<f32>(pixel) + 0.5;
+    if (all(L.size.xy == L.isz.xy)) { return centre; }
+    return centre * (vec2<f32>(L.size.xy) / vec2<f32>(L.isz.xy));
+}
+
 // Specular temporal accumulation on the traced grid: this frame's specular sample (with the resolved reflection,
 // `refl`) blended into its history. Writes `spec_hist` (rgb, frames), the specular filter's input (`spec_store(0u, ..)`),
 // the specular chart's state (`diffuse_mom`.z of this frame's half, which `dtemporal` has written by then) and the
@@ -916,7 +924,7 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     // where the pixel's centre was (the sample's surface, through the centre). Fetched where the jittered sample
     // itself was, it was resampled at a new sub-pixel offset every frame, each time a little blurrier: the wet
     // street's reflections converged to blobs (Kabukichō, bench-ghosting's converged frames).
-    let sp = (vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5) * vec2<f32>(f32(L.size.x) / f32(iw), f32(L.size.y) / f32(ih));
+    let sp = traced_centre(gid.xy);
     let dir = ray_dir(L.cur, sp.x, sp.y);
     var p = L.cur.pos.xyz + dir * 1.0e6;
     var depth = 0.0;
@@ -1173,7 +1181,7 @@ fn spec_filter_traced(gid: vec3<u32>, step: i32, from_a: bool) {
     }
     let gn = oct_dec(gb0.x);
     let young = c.w < 4.0;
-    let sp = (vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5) * vec2<f32>(f32(L.size.x) / f32(w), f32(L.size.y) / f32(h));
+    let sp = traced_centre(gid.xy);
     let vdir = ray_dir(L.cur, sp.x, sp.y);
     let nov = abs(dot(gn, -vdir));
     let n_scr = vec2<f32>(dot(gn, L.cur.right.xyz), -dot(gn, L.cur.up.xyz));
