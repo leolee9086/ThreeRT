@@ -223,6 +223,11 @@ impl NativeLayout {
         self.maximum
     }
 
+    // 只有自动计划在整个任务中承诺复用全幅工作窗。显式边长下一段仍可改变。
+    pub(super) fn in_place(self) -> bool {
+        self.grid.is_some_and(|grid| grid.count == [1, 1])
+    }
+
     pub(super) fn plan(&self, samples: u32) -> Result<(Plan, u32)> {
         if let Some(grid) = self.grid {
             let plan = Plan::tiled(self.full, grid.work, grid.count);
@@ -235,7 +240,8 @@ impl NativeLayout {
         Ok((Plan::new(self.full, edge, samples), count))
     }
 
-    /// 统一调用入口。linear 为 None 表示只封存历史；swap 为 None 表示终段。
+    /// linear 为空时只封存历史，swap 为空时结束。按需调用文件工厂，
+    /// 自动全幅续算直接持有原生历史，直至终段或调用方结束成片模式。
     pub fn begin(
         self,
         core: &LiveCore,
@@ -243,7 +249,7 @@ impl NativeLayout {
         reverse: bool,
         previous: Option<NativeHistory>,
         linear: Option<File>,
-        swap: Option<File>,
+        swap: Option<&dyn Fn() -> Result<File>>,
     ) -> Result<NativeEpoch> {
         NativeEpoch::begin(core, self, samples, reverse, previous, linear, swap)
     }

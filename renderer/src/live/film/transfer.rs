@@ -69,11 +69,10 @@ impl<'a> Transfer<'a> {
         Ok(planes)
     }
 
-    pub(super) fn restore(&mut self, history: &mut NativeHistory) -> Result<()> {
-        let mut planes = self.planes(history.reuse.layers(), false)?;
-        history
-            .bank
-            .exchange(&self.core.g, &mut planes, false, self.stats)?;
+    pub(super) fn restore(&mut self, reuse: Reuse, pages: &mut (Store, Bank)) -> Result<()> {
+        let (store, bank) = pages;
+        let mut planes = self.planes(reuse.layers(), false)?;
+        bank.exchange(&self.core.g, &mut planes, false, self.stats)?;
         for p in planes {
             let len = p.span(p.rows);
             let mut view = self
@@ -87,11 +86,9 @@ impl<'a> Transfer<'a> {
                 )
                 .context("无法分配历史上传页")?;
             let io = Instant::now();
-            history
-                .store
-                .gather(p.layer, p.rect, p.pitch, self.stats, |start, src| {
-                    view.slice(start..start + src.len()).copy_from_slice(src);
-                })?;
+            store.gather(p.layer, p.rect, p.pitch, self.stats, |start, src| {
+                view.slice(start..start + src.len()).copy_from_slice(src);
+            })?;
             self.stats.read_ms += ms(io);
             self.stats.read_bytes += p.bytes();
             self.stats.upload_bytes += len;

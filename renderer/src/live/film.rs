@@ -156,11 +156,32 @@ impl Reuse {
     }
 }
 
-/// A sealed epoch may be used as input, but never as its own output.
+// 同一工作窗就地续算。每个 Targets 独有的参数缓冲在首次扩容时也保持身份；
+// 重置或更换尺寸由 reset 标记，额外提交由物理帧号识别。
+enum HistoryData {
+    Local { target: wgpu::Buffer, frame: u32 },
+    Paged(Box<(Store, Bank)>),
+}
+
+impl HistoryData {
+    fn pages(&mut self) -> Option<&mut (Store, Bank)> {
+        match self {
+            Self::Local { .. } => None,
+            Self::Paged(pages) => Some(pages),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Local { .. } => 0,
+            Self::Paged(pages) => pages.1.bytes(),
+        }
+    }
+}
+
+/// 只可消费上一轮完整覆盖的历史。原位历史要求继续使用同一原生全幅视图。
 pub struct NativeHistory {
-    store: Store,
-    // 页面按层选择设备或主存，只有上一代有资格被读取。spare 从不作为输入。
-    bank: Bank,
+    data: HistoryData,
     spare: Option<Bank>,
     device: wgpu::Device,
     full: [u32; 2],
@@ -183,7 +204,7 @@ pub struct NativeEpoch {
     cursor: u32,
     start: u32,
     previous: Option<NativeHistory>,
-    swap: Option<(Store, Bank)>,
+    swap: Option<HistoryData>,
     device: wgpu::Device,
     linear: Option<File>,
     staging: Option<wgpu::Buffer>,
@@ -261,13 +282,28 @@ impl LiveCore {
         let [w, h] = window.work.size;
         let [x, y] = window.work.at;
         let [fw, fh] = window.full;
+        // 在真正消费时验证，覆盖创建下一段后、首次提交前插入交互帧的情况。
+        let pages = match previous {
+            Some(p) => match &mut p.data {
+                HistoryData::Local { target, frame } => {
+                    ensure!(
+                        *target == self.targets.params
+                            && *frame == self.frame
+                            && !self.reset
+                            && self.sc.base.film_window == [0, 0, fw, fh],
+                        "原位时域历史已被重置或覆盖"
+                    );
+                    return Ok(());
+                }
+                HistoryData::Paged(data) => Some((p.frames, p.reuse, p.jitter, data)),
+            },
+            None => None,
+        };
         let n = u64::from(w) * u64::from(h);
         self.resize(w, h)?;
         self.aspect = fw as f32 / fh as f32;
         self.sc.base.film_window = [x, y, fw, fh];
-        self.film_epoch = self
-            .frame
-            .wrapping_sub(previous.as_ref().map_or(0, |p| p.frames));
+        self.film_epoch = self.frame.wrapping_sub(pages.as_ref().map_or(0, |p| p.0));
         self.reset_history();
         self.prev_cam = self.cam;
         self.prev_decoupled = false;
@@ -292,18 +328,18 @@ impl LiveCore {
             !(direct || indirect) || u64::from(self.lreuse_cap) >= n,
             "工作窗超过储备池容量，不能静默禁用复用"
         );
-        if let Some(p) = previous {
+        if let Some((done, reuse, jitter, data)) = pages {
             Transfer {
                 core: self,
                 window,
-                done: p.frames,
+                done,
                 stats,
             }
-            .restore(p)?;
-            self.lreuse_fresh = !p.reuse.direct;
-            self.ireuse_fresh = !p.reuse.indirect;
-            if p.reuse.lists {
-                let (dx, dy) = frame::light_tile_offset(p.frames - 1);
+            .restore(reuse, data)?;
+            self.lreuse_fresh = !reuse.direct;
+            self.ireuse_fresh = !reuse.indirect;
+            if reuse.lists {
+                let (dx, dy) = frame::light_tile_offset(done - 1);
                 let cu = self.cam.uniform(self.aspect);
                 self.light_tiles = Some((
                     layout::light_tiles(w),
@@ -314,8 +350,8 @@ impl LiveCore {
             }
             self.reset = false;
             self.prev_isz = (w, h);
-            self.targets.reservoir_jitter = p.jitter;
-            self.history_len = (p.frames as f32).min(HISTORY_FRAMES);
+            self.targets.reservoir_jitter = jitter;
+            self.history_len = (done as f32).min(HISTORY_FRAMES);
         }
         Ok(())
     }
@@ -340,7 +376,7 @@ impl NativeEpoch {
             reverse,
             previous,
             Some(linear),
-            swap,
+            swap.map(|file| || Ok(file)),
         )
     }
 
@@ -361,7 +397,7 @@ impl NativeEpoch {
             reverse,
             previous,
             None,
-            Some(swap),
+            Some(|| Ok(swap)),
         )
     }
 
@@ -372,7 +408,7 @@ impl NativeEpoch {
         reverse: bool,
         mut previous: Option<NativeHistory>,
         linear: Option<File>,
-        swap: Option<File>,
+        swap: Option<impl FnOnce() -> Result<File>>,
     ) -> Result<Self> {
         let full = layout.full;
         ensure!(linear.is_some() || swap.is_some(), "分段必须产出底片或历史");
@@ -393,6 +429,10 @@ impl NativeEpoch {
         if let Some(p) = &previous {
             ensure!(p.device == core.g.device, "不能跨设备恢复原生成片历史");
             ensure!(
+                layout.in_place() || matches!(p.data, HistoryData::Paged(_)),
+                "原位历史要求继续使用自动全幅视图"
+            );
+            ensure!(
                 full == p.full && core.cam == p.camera && core.time == p.time,
                 "上一段历史的机位、时间或画幅不兼容"
             );
@@ -407,12 +447,19 @@ impl NativeEpoch {
         // 复用同一队列保证先读后写；不等待 fence，也不申请第三代。
         // 终段只读上一代，直接释放空闲的写代。
         let spare = previous.as_mut().and_then(|p| p.spare.take());
-        let swap = swap.map(|file| {
-            let bank = spare
-                .filter(|bank| bank.bytes() <= layout.history_budget)
-                .unwrap_or_else(|| Bank::new(layout.history_budget));
-            (Store::new(file), bank)
-        });
+        let swap = match swap {
+            None => None,
+            Some(_) if layout.in_place() => Some(HistoryData::Local {
+                target: core.targets.params.clone(),
+                frame: core.frame.wrapping_add(samples),
+            }),
+            Some(open) => {
+                let bank = spare
+                    .filter(|bank| bank.bytes() <= layout.history_budget)
+                    .unwrap_or_else(|| Bank::new(layout.history_budget));
+                Some(HistoryData::Paged(Box::new((Store::new(open()?), bank))))
+            }
+        };
         Ok(Self {
             full,
             plan,
@@ -514,11 +561,11 @@ impl NativeEpoch {
         t.save(
             reuse,
             self.linear.as_mut(),
-            self.swap.as_mut(),
+            self.swap.as_mut().and_then(HistoryData::pages),
             &mut self.staging,
         )?;
-        self.stats.device_peak = self.swap.as_ref().map_or(0, |(_, bank)| bank.bytes())
-            + self.previous.as_ref().map_or(0, |p| p.bank.bytes());
+        self.stats.device_peak = self.swap.as_ref().map_or(0, HistoryData::bytes)
+            + self.previous.as_ref().map_or(0, |p| p.data.bytes());
         self.stats.save_ms += ms(save);
         self.completed += 1;
         self.cursor = 0;
@@ -549,10 +596,12 @@ impl NativeEpoch {
                 serde_json::to_string(&self.stats)?
             );
         }
-        let history = self.swap.map(|(store, bank)| NativeHistory {
-            store,
-            bank,
-            spare: self.previous.map(|p| p.bank),
+        let history = self.swap.map(|data| NativeHistory {
+            spare: match (self.previous.map(|p| p.data), &data) {
+                (Some(HistoryData::Paged(pages)), HistoryData::Paged(_)) => Some(pages.1),
+                _ => None,
+            },
+            data,
             device: self.device,
             full: self.full,
             frames: self.start + self.samples,
@@ -667,6 +716,53 @@ mod tests {
 
     #[test]
     #[ignore = "需要原生 GPU 与偏移灯表"]
+    fn automatic_full_view_continues_across_publications() -> Result<()> {
+        let full = [457, 283];
+        let (mut core, reference) = locked_frame(full, 14, 17)?;
+        let layout = NativeLayout::select(&core, full, None, 17)?;
+        assert!(layout.in_place());
+        let never = || -> Result<File> { panic!("原位续算不需要历史文件") };
+        // 第一帧可预览，第二段只推进时域，第三段发布 17 帧成片。
+        let mut history = None;
+        for (frames, publish, done) in [(1, true, 1), (15, false, 16), (1, true, 17)] {
+            let mut epoch = layout.begin(
+                &core,
+                frames,
+                false,
+                history.take(),
+                publish.then(scratch).transpose()?,
+                Some(&never),
+            )?;
+            while !epoch.step(&mut core)? {}
+            let s = &epoch.stats;
+            assert_eq!(s.read_bytes + s.history_bytes + s.upload_bytes, 0);
+            assert_eq!(s.map_count, u64::from(publish));
+            if publish {
+                let (mut linear, next) = epoch.seal()?;
+                assert_eq!(next.as_ref().unwrap().frames, done);
+                if done == 17 {
+                    check_linear(&mut linear, &reference)?;
+                }
+                history = next;
+            } else {
+                history = Some(epoch.seal_history()?);
+            }
+        }
+        // 插帧和显式重置各自都会使原位历史失效，即便机位、时间、画幅没变。
+        let mut interrupted = layout.begin(&core, 1, false, history, Some(scratch()?), None)?;
+        core.render_sensor(SensorHistory::Progressive, |_, _| {});
+        assert!(interrupted.step(&mut core).is_err());
+        let mut fresh = layout.begin(&core, 1, false, None, None, Some(&never))?;
+        assert!(fresh.step(&mut core)?);
+        let prev = Some(fresh.seal_history()?);
+        let mut reset = layout.begin(&core, 1, false, prev, Some(scratch()?), None)?;
+        core.reset_history();
+        assert!(reset.step(&mut core).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "需要原生 GPU 与偏移灯表"]
     fn device_banks_recycle_shifted_light_lists() -> Result<()> {
         let full = [693, 431];
         let runs = [(213, 1), (185, 3), (239, 2), (221, 1)];
@@ -684,7 +780,7 @@ mod tests {
                 i % 2 == 1,
                 previous.take(),
                 last.then(|| result.try_clone()).transpose()?,
-                (!last).then(scratch).transpose()?,
+                (!last).then_some(&scratch as &dyn Fn() -> Result<File>),
             )?;
             while !epoch.step(&mut core)? {}
             let s = &epoch.stats;
