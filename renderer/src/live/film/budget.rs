@@ -139,6 +139,10 @@ pub struct NativeLayout {
     fixed_edge: Option<u32>,
     grid: Option<Grid>,
     maximum: u32,
+    // 工作窗已经占用后，允许历史驻留的总余量。默认按两代分配；
+    // 调度器确认任务最多只会有一代同时存活时，可以显式提升这一代的预算。
+    history_capacity: u64,
+    history_limit: u64,
     pub(super) history_budget: u64,
 }
 
@@ -149,6 +153,8 @@ impl NativeLayout {
             fixed_edge: Some(edge),
             grid: None,
             maximum: NATIVE_EPOCH_FRAMES,
+            history_capacity: 0,
+            history_limit: 0,
             history_budget: 0,
         }
     }
@@ -196,31 +202,50 @@ impl NativeLayout {
             maximum = frames;
         }
         let (bytes, largest) = footprint.measure(grid.work);
-        // 工作视图始终驻留。封存时前后两代并存，按同一余量均分；没有真实预算时
-        // 仍走有界主存和冷页。诊断上限只允许继续压低设备缓存。
-        let mut history_budget = if free.is_some() && grid.count != [1, 1] {
-            (available - bytes) / 2
+        // 工作视图始终驻留。默认按封存时前后两代可能并存来均分余量；没有真实
+        // 预算时仍走有界主存和冷页。已知任务最多只需一代时，由调用方显式降代。
+        let history_capacity = if free.is_some() && grid.count != [1, 1] {
+            available.saturating_sub(bytes)
         } else {
             0
         };
-        if let Ok(s) = std::env::var("THREERT_FILM_DEVICE_MIB") {
-            let cap = s.parse::<u64>().context("无效的 THREERT_FILM_DEVICE_MIB")?;
-            history_budget = history_budget.min(cap.saturating_mul(MIB));
-        }
+        let history_limit = match std::env::var("THREERT_FILM_DEVICE_MIB") {
+            Ok(s) => s
+                .parse::<u64>()
+                .context("无效的 THREERT_FILM_DEVICE_MIB")?
+                .saturating_mul(MIB),
+            Err(_) => u64::MAX,
+        };
+        let history_budget = (history_capacity / 2).min(history_limit);
         if std::env::var("THREERT_FILM_STATS").as_deref() == Ok("1") {
-            eprintln!("native_plan free={free:?} available={available} limit={limit} bytes={bytes} largest={largest} grid={:?} work={:?} frames={maximum} history_budget={history_budget}",grid.count,grid.work);
+            eprintln!(
+                "native_plan free={free:?} available={available} limit={limit} bytes={bytes} largest={largest} grid={:?} work={:?} frames={maximum} history_budget={history_budget}",
+                grid.count, grid.work
+            );
         }
         Ok(Self {
             full,
             fixed_edge: None,
             grid: Some(grid),
             maximum,
+            history_capacity,
+            history_limit,
             history_budget,
         })
     }
 
     pub fn frame_limit(self) -> u32 {
         self.maximum
+    }
+
+    /// 设置任务期间同时驻留的历史代数。
+    ///
+    /// 原生分页最多需要两代：当前工作窗读取上一代，同时写入下一代。
+    /// 只有调用方已经根据完整排程确认不会出现这种重叠时，才能使用一代预算。
+    pub fn with_history_banks(mut self, banks: u32) -> Result<Self> {
+        ensure!((1..=2).contains(&banks), "原生历史代数必须在 1 到 2 之间");
+        self.history_budget = (self.history_capacity / u64::from(banks)).min(self.history_limit);
+        Ok(self)
     }
 
     // 只有自动计划在整个任务中承诺复用全幅工作窗。显式边长下一段仍可改变。
@@ -285,6 +310,44 @@ mod tests {
             assert!(bytes <= available && largest <= binding);
         }
         assert!(Grid::choose(full, 16, HEAVY, one, 0).is_none());
+    }
+
+    #[test]
+    fn history_budget_uses_only_the_generations_the_schedule_can_overlap() {
+        let layout = NativeLayout {
+            full: [3840, 2160],
+            fixed_edge: None,
+            grid: Some(Grid {
+                work: [2256, 2160],
+                count: [2, 1],
+            }),
+            maximum: 16,
+            history_capacity: 1_951_478_400,
+            history_limit: u64::MAX,
+            history_budget: 975_739_200,
+        };
+        assert_eq!(
+            layout.with_history_banks(1).unwrap().history_budget,
+            1_951_478_400
+        );
+        assert_eq!(
+            layout.with_history_banks(2).unwrap().history_budget,
+            975_739_200
+        );
+        let capped = NativeLayout {
+            history_limit: 800 * MIB,
+            ..layout
+        };
+        assert_eq!(
+            capped.with_history_banks(1).unwrap().history_budget,
+            800 * MIB
+        );
+        assert_eq!(
+            capped.with_history_banks(2).unwrap().history_budget,
+            800 * MIB
+        );
+        assert!(layout.with_history_banks(0).is_err());
+        assert!(layout.with_history_banks(3).is_err());
     }
 
     #[test]
