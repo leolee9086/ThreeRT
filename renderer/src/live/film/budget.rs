@@ -139,6 +139,7 @@ pub struct NativeLayout {
     fixed_edge: Option<u32>,
     grid: Option<Grid>,
     maximum: u32,
+    pub(super) history_budget: u64,
 }
 
 impl NativeLayout {
@@ -148,6 +149,7 @@ impl NativeLayout {
             fixed_edge: Some(edge),
             grid: None,
             maximum: NATIVE_EPOCH_FRAMES,
+            history_budget: 0,
         }
     }
 
@@ -193,15 +195,27 @@ impl NativeLayout {
         if grid.count == [1, 1] {
             maximum = frames;
         }
+        let (bytes, largest) = footprint.measure(grid.work);
+        // 工作视图始终驻留。封存时前后两代并存，按同一余量均分；没有真实预算时
+        // 仍走有界主存和冷页。诊断上限只允许继续压低设备缓存。
+        let mut history_budget = if free.is_some() && grid.count != [1, 1] {
+            (available - bytes) / 2
+        } else {
+            0
+        };
+        if let Ok(s) = std::env::var("THREERT_FILM_DEVICE_MIB") {
+            let cap = s.parse::<u64>().context("无效的 THREERT_FILM_DEVICE_MIB")?;
+            history_budget = history_budget.min(cap.saturating_mul(MIB));
+        }
         if std::env::var("THREERT_FILM_STATS").as_deref() == Ok("1") {
-            let (bytes, largest) = footprint.measure(grid.work);
-            eprintln!("native_plan free={free:?} available={available} limit={limit} bytes={bytes} largest={largest} grid={:?} work={:?} frames={maximum}",grid.count,grid.work);
+            eprintln!("native_plan free={free:?} available={available} limit={limit} bytes={bytes} largest={largest} grid={:?} work={:?} frames={maximum} history_budget={history_budget}",grid.count,grid.work);
         }
         Ok(Self {
             full,
             fixed_edge: None,
             grid: Some(grid),
             maximum,
+            history_budget,
         })
     }
 

@@ -1,5 +1,7 @@
 //! 历史恢复和保存共用同一份布局。保存用单槽、有界的批次，绝不为扫描线提交 GPU 命令。
 use super::*;
+mod resident;
+pub(super) use resident::Bank;
 
 // 限制可映射内存，不跟全幅或历史层数增长。极宽窗口按行分段。
 const READBACK_CAP: u64 = 128 << 20;
@@ -68,7 +70,11 @@ impl<'a> Transfer<'a> {
     }
 
     pub(super) fn restore(&mut self, history: &mut NativeHistory) -> Result<()> {
-        for p in self.planes(history.reuse.layers(), false)? {
+        let mut planes = self.planes(history.reuse.layers(), false)?;
+        history
+            .bank
+            .exchange(&self.core.g, &mut planes, false, self.stats)?;
+        for p in planes {
             let len = p.span(p.rows);
             let mut view = self
                 .core
@@ -97,18 +103,27 @@ impl<'a> Transfer<'a> {
         &mut self,
         reuse: Reuse,
         mut linear: Option<&mut File>,
-        mut history: Option<&mut Store>,
+        swap: Option<&mut (Store, Bank)>,
         staging: &mut Option<wgpu::Buffer>,
     ) -> Result<()> {
         let layers = linear.is_some().then_some(Layer::Linear).into_iter().chain(
-            history
-                .is_some()
+            swap.is_some()
                 .then_some(reuse)
                 .into_iter()
                 .flat_map(Reuse::layers),
         );
-        let planes = self.planes(layers, true)?;
+        let mut planes = self.planes(layers, true)?;
         let g = &self.core.g;
+        let mut history = if let Some((store, bank)) = swap {
+            bank.prepare(g, self.window.full, reuse);
+            bank.exchange(g, &mut planes, true, self.stats)?;
+            Some(store)
+        } else {
+            None
+        };
+        if planes.is_empty() {
+            return Ok(());
+        }
         // 一次映射的容量与最高一行同阶或受常量约束，且不超过设备单缓冲上限。
         let largest_row = planes.iter().map(|p| p.row).max().unwrap_or(0);
         let cap = READBACK_CAP

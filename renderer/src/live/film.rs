@@ -16,7 +16,7 @@ use plan::Plan;
 mod stats;
 use stats::{ms, Stats};
 mod transfer;
-use transfer::Transfer;
+use transfer::{Bank, Transfer};
 
 /// Bound temporal influence by exchanging actual history, not by resetting every N frames.
 /// A-trous: 2*(1+2+4+8+16) = 62; the final judge/rejection/bilinear and
@@ -159,6 +159,10 @@ impl Reuse {
 /// A sealed epoch may be used as input, but never as its own output.
 pub struct NativeHistory {
     store: Store,
+    // 页面按层选择设备或主存，只有上一代有资格被读取。spare 从不作为输入。
+    bank: Bank,
+    spare: Option<Bank>,
+    device: wgpu::Device,
     full: [u32; 2],
     frames: u32,
     reuse: Reuse,
@@ -179,7 +183,8 @@ pub struct NativeEpoch {
     cursor: u32,
     start: u32,
     previous: Option<NativeHistory>,
-    swap: Option<Store>,
+    swap: Option<(Store, Bank)>,
+    device: wgpu::Device,
     linear: Option<File>,
     staging: Option<wgpu::Buffer>,
     reuse: Option<Reuse>,
@@ -365,7 +370,7 @@ impl NativeEpoch {
         layout: NativeLayout,
         samples: u32,
         reverse: bool,
-        previous: Option<NativeHistory>,
+        mut previous: Option<NativeHistory>,
         linear: Option<File>,
         swap: Option<File>,
     ) -> Result<Self> {
@@ -386,6 +391,7 @@ impl NativeEpoch {
             "先导阶段尚未完成，不能分块修改同一世界缓存"
         );
         if let Some(p) = &previous {
+            ensure!(p.device == core.g.device, "不能跨设备恢复原生成片历史");
             ensure!(
                 full == p.full && core.cam == p.camera && core.time == p.time,
                 "上一段历史的机位、时间或画幅不兼容"
@@ -397,6 +403,16 @@ impl NativeEpoch {
             "native sample sequence overflow"
         );
         let (plan, cores) = layout.plan(samples)?;
+        // 仅从两段前已经用完的读代取回写缓冲。GPU 仍可能在执行上次读取，
+        // 复用同一队列保证先读后写；不等待 fence，也不申请第三代。
+        // 终段只读上一代，直接释放空闲的写代。
+        let spare = previous.as_mut().and_then(|p| p.spare.take());
+        let swap = swap.map(|file| {
+            let bank = spare
+                .filter(|bank| bank.bytes() <= layout.history_budget)
+                .unwrap_or_else(|| Bank::new(layout.history_budget));
+            (Store::new(file), bank)
+        });
         Ok(Self {
             full,
             plan,
@@ -406,7 +422,8 @@ impl NativeEpoch {
             cursor: 0,
             start,
             previous,
-            swap: swap.map(Store::new),
+            swap,
+            device: core.g.device.clone(),
             linear,
             reuse: None,
             jitter: None,
@@ -441,7 +458,7 @@ impl NativeEpoch {
             "native epoch already sealed or interrupted"
         );
         ensure!(
-            self.camera == core.cam && self.time == core.time,
+            self.camera == core.cam && self.time == core.time && self.device == core.g.device,
             "分页期间机位或场景时间发生变化"
         );
         let window = self.plan.window(self.completed, self.reverse);
@@ -500,6 +517,8 @@ impl NativeEpoch {
             self.swap.as_mut(),
             &mut self.staging,
         )?;
+        self.stats.device_peak = self.swap.as_ref().map_or(0, |(_, bank)| bank.bytes())
+            + self.previous.as_ref().map_or(0, |p| p.bank.bytes());
         self.stats.save_ms += ms(save);
         self.completed += 1;
         self.cursor = 0;
@@ -530,8 +549,11 @@ impl NativeEpoch {
                 serde_json::to_string(&self.stats)?
             );
         }
-        let history = self.swap.map(|store| NativeHistory {
+        let history = self.swap.map(|(store, bank)| NativeHistory {
             store,
+            bank,
+            spare: self.previous.map(|p| p.bank),
+            device: self.device,
             full: self.full,
             frames: self.start + self.samples,
             reuse,
@@ -643,8 +665,64 @@ mod tests {
         compare_locked([849, 413], 14, [317, 289, 271], [16, 5])
     }
 
-    fn compare_locked(full: [u32; 2], lights: u32, edges: [u32; 3], split: [u32; 2]) -> Result<()> {
-        let total = split[0] + split[1];
+    #[test]
+    #[ignore = "需要原生 GPU 与偏移灯表"]
+    fn device_banks_recycle_shifted_light_lists() -> Result<()> {
+        let full = [693, 431];
+        let runs = [(213, 1), (185, 3), (239, 2), (221, 1)];
+        let (mut core, reference) = locked_frame(full, 14, runs.iter().map(|r| r.1).sum())?;
+        let mut previous = None;
+        let mut result = scratch()?;
+        for (i, (edge, frames)) in runs.into_iter().enumerate() {
+            // 第三段复用第一段的写页；每段换切口，不能借上一窗残留补齐偏移灯表。
+            let last = i + 1 == runs.len();
+            let mut layout = NativeLayout::fixed(full, edge);
+            layout.history_budget = 128 << 20;
+            let mut epoch = layout.begin(
+                &core,
+                frames,
+                i % 2 == 1,
+                previous.take(),
+                last.then(|| result.try_clone()).transpose()?,
+                (!last).then(scratch).transpose()?,
+            )?;
+            while !epoch.step(&mut core)? {}
+            let s = &epoch.stats;
+            assert_eq!(s.device_read_bytes > 0, i > 0);
+            assert_eq!(s.device_write_bytes > 0, !last);
+            assert_eq!(s.read_bytes, s.device_read_bytes);
+            assert_eq!(s.history_bytes, s.device_write_bytes);
+            assert_eq!(
+                s.cache_bytes + s.cold_reads + s.cold_writes + s.upload_bytes,
+                0
+            );
+            if last {
+                assert!(epoch.seal()?.1.is_none());
+            } else {
+                assert_eq!(s.map_count, 0);
+                let h = epoch.seal_history()?;
+                assert!(h.reuse.lists);
+                previous = Some(h);
+            }
+        }
+        check_linear(&mut result, &reference)
+    }
+
+    fn check_linear(file: &mut File, reference: &[f32]) -> Result<()> {
+        file.rewind()?;
+        let mut rgba = vec![[0u32; 4]; reference.len() / 3];
+        file.read_exact(bytemuck::cast_slice_mut(&mut rgba))?;
+        for (i, (pixel, rgb)) in rgba.iter().zip(reference.chunks_exact(3)).enumerate() {
+            assert_eq!(
+                &pixel[..3],
+                bytemuck::cast_slice::<f32, u32>(rgb),
+                "像素 {i}"
+            );
+        }
+        Ok(())
+    }
+
+    fn locked_frame(full: [u32; 2], lights: u32, total: u32) -> Result<(LiveCore, Vec<f32>)> {
         let mut core = super::super::display::tests::fixture_lit(
             397,
             237,
@@ -671,6 +749,12 @@ mod tests {
         }
         let reference = core.read_hdr()?;
         ensure!(reference.iter().any(|&v| v > 1.0), "empty or clipped HDR");
+        Ok((core, reference))
+    }
+
+    fn compare_locked(full: [u32; 2], lights: u32, edges: [u32; 3], split: [u32; 2]) -> Result<()> {
+        let total = split[0] + split[1];
+        let (mut core, reference) = locked_frame(full, lights, total)?;
         let display = core.read_bgra()?;
         let exposure = core.display_exposure()?;
         let profile = core.display_profile().clone();
