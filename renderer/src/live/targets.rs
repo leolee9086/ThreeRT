@@ -257,7 +257,7 @@ pub struct Targets {
 /// `direct`: the direct light's buffer in outputs of vec4s: 1, the traced pixels' direct light alone; 3 with the
 /// output grid's guides after it (two vec4s an output pixel: pathtrace.wgsl `guide_at`), 4 with a medium's record a
 /// traced pixel after those (`seen_medium_at`).
-fn kernel_bytes(w: u32, h: u32, direct: u64) -> [u64; 5] {
+pub(super) fn kernel_bytes(w: u32, h: u32, direct: u64) -> [u64; 5] {
     let n = (w * h) as u64;
     [n * 32, n * 16, n * 16 * direct, layout::light_lists(w, h) as u64 * 16, n * 32]
 }

@@ -14,6 +14,41 @@ struct Axis {
 }
 
 impl Axis {
+    // 若有 k 个不同工作窗，每次移动都是 8 的倍数，最大步长不超过
+    // work - 2*halo。把可移动区按 8 像素量化后均分，求最小公共工作宽度。
+    fn tiled(length: u32, work: u32, parts: u32) -> Self {
+        if parts == 1 {
+            return Self {
+                work: length,
+                spans: vec![Span {
+                    start: 0,
+                    end: length,
+                    origin: 0,
+                }],
+            };
+        }
+        let units = (length - work) / 8;
+        let origin = |i: u32| (u64::from(i) * u64::from(units) / u64::from(parts - 1)) as u32 * 8;
+        let mut spans = Vec::with_capacity(parts as usize);
+        let mut start = 0;
+        for i in 0..parts {
+            let at = origin(i);
+            // 切在相邻窗的重叠区中点，两侧都有完整保护带。
+            let end = if i + 1 == parts {
+                length
+            } else {
+                (at + work + origin(i + 1)) / 2
+            };
+            spans.push(Span {
+                start,
+                end,
+                origin: at,
+            });
+            start = end;
+        }
+        Self { work, spans }
+    }
+
     fn new(length: u32, edge: u32, halo: u32) -> Self {
         // 所有工作窗复用同一分配，首尾均严守 8 像素全幅相位。
         let limit = length.saturating_sub(edge.saturating_add(2 * halo + 7)) & !7;
@@ -43,6 +78,20 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn tiled(full: [u32; 2], work: [u32; 2], grid: [u32; 2]) -> Self {
+        Self {
+            full,
+            axes: std::array::from_fn(|i| Axis::tiled(full[i], work[i], grid[i])),
+        }
+    }
+
+    pub(super) fn geometry(&self) -> ([u32; 2], [u32; 2]) {
+        (
+            self.axes.each_ref().map(|a| a.work),
+            self.axes.each_ref().map(|a| a.spans.len() as u32),
+        )
+    }
+
     pub(super) fn new(full: [u32; 2], edge: u32, frames: u32) -> Self {
         let halo = SPATIAL + TEMPORAL * frames;
         Self {

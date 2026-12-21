@@ -161,13 +161,22 @@ impl<'a> Transfer<'a> {
                         let [x, y] = p.rect.at;
                         let disk =
                             (u64::from(y) + first) * p.stride + u64::from(x) * p.layer.bytes();
-                        for i in 0..count {
-                            let pos = (start + i * p.pitch) as usize;
-                            linear.seek(SeekFrom::Start(disk + i * p.stride))?;
-                            linear.write_all(&bytes[pos..pos + p.row as usize])?;
+                        // 全幅或横向条带：显存和文件都连续，本批只需一次定位和写入。
+                        if p.row == p.pitch && p.row == p.stride {
+                            linear.seek(SeekFrom::Start(disk))?;
+                            linear.write_all(
+                                &bytes[start as usize..(start + count * p.row) as usize],
+                            )?;
+                            self.stats.writes += 1;
+                        } else {
+                            for i in 0..count {
+                                let pos = (start + i * p.pitch) as usize;
+                                linear.seek(SeekFrom::Start(disk + i * p.stride))?;
+                                linear.write_all(&bytes[pos..pos + p.row as usize])?;
+                            }
+                            self.stats.writes += count;
                         }
                         self.stats.linear_bytes += count * p.row;
-                        self.stats.writes += count;
                     } else {
                         let mut rect = p.rect;
                         rect.at[1] += first as u32;

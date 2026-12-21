@@ -59,7 +59,7 @@ pub use display::{DisplayExposure, DisplayProfile};
 #[cfg(not(target_arch = "wasm32"))]
 mod film;
 #[cfg(not(target_arch = "wasm32"))]
-pub use film::{NativeEpoch, NativeHistory, NATIVE_EPOCH_FRAMES};
+pub use film::{NativeEpoch, NativeHistory, NativeLayout, NATIVE_EPOCH_FRAMES};
 mod frame_gen;
 #[cfg(dlss)]
 mod dlss;
@@ -1145,12 +1145,20 @@ impl LiveCore {
         (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
     }
 
+    // 分配和出图计划必须使用同一套首击、玻璃链及储备池尺寸。
+    fn first_bytes(&self) -> u64 {
+        let chain = if self.sc.up.kernel.features & (gpu::F_MIRROR | gpu::F_GLASS) != 0 { 128 } else { 32 };
+        chain + if self.direct_pass { gpu::SURFACE_BYTES } else { 0 }
+    }
+
+    fn reuse_vectors(indirect: bool) -> u64 { if indirect { 21 } else { 9 } }
+
     /// Room for a frame's camera hits at `pixels` traced pixels: 32 bytes each, 96 more for a primary chain in a
     /// scene with a mirror or glass (`gpu::F_MIRROR | gpu::F_GLASS`; pathtrace.wgsl `Chain`: without the room the first
     /// pass follows neither), and the surface the paths find there (`gpu::SURFACE_BYTES`: without the room the paths
     /// light it themselves). The buffer follows the traced size, a quarter larger than asked, as `finish`'s records do.
     pub(super) fn ensure_first(&mut self, pixels: u64) {
-        let each = if self.sc.up.kernel.features & (gpu::F_MIRROR | gpu::F_GLASS) != 0 { 128 } else { 32 } + if self.direct_pass { gpu::SURFACE_BYTES } else { 0 };
+        let each = self.first_bytes();
         if self.targets.kernel.first.size >= pixels * each {
             return;
         }
@@ -1194,7 +1202,7 @@ impl LiveCore {
         let cap_pixels = (pixels + pixels / 4).min(self.w as u64 * self.h as u64).max(1);
         let any_reuse = lreuse || ireuse;
         let want_cap = if any_reuse { cap_pixels.max(self.lreuse_cap as u64) } else { self.lreuse_cap as u64 };
-        let vecs_per_cap = if ireuse { 21 } else { 9 };
+        let vecs_per_cap = Self::reuse_vectors(ireuse);
         let jspec_need = if !ireuse && guides { 2 * pixels } else { 0 };
         let jspec_alloc = if !ireuse && guides { 2 * cap_pixels } else { 0 };
         let can_fit = self.g.buffer_fits((vecs_per_cap * want_cap + jspec_alloc) * 16);

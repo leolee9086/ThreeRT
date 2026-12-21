@@ -7,6 +7,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::time::Instant;
 
+mod budget;
+pub use budget::NativeLayout;
 mod history;
 use history::Store;
 mod plan;
@@ -328,8 +330,7 @@ impl NativeEpoch {
     ) -> Result<Self> {
         Self::begin(
             core,
-            full,
-            edge,
+            NativeLayout::fixed(full, edge),
             samples,
             reverse,
             previous,
@@ -350,8 +351,7 @@ impl NativeEpoch {
     ) -> Result<Self> {
         Self::begin(
             core,
-            full,
-            edge,
+            NativeLayout::fixed(full, edge),
             samples,
             reverse,
             previous,
@@ -360,17 +360,17 @@ impl NativeEpoch {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn begin(
         core: &LiveCore,
-        full: [u32; 2],
-        edge: u32,
+        layout: NativeLayout,
         samples: u32,
         reverse: bool,
         previous: Option<NativeHistory>,
         linear: Option<File>,
         swap: Option<File>,
     ) -> Result<Self> {
+        let full = layout.full;
+        ensure!(linear.is_some() || swap.is_some(), "分段必须产出底片或历史");
         core.validate_native_film()?;
         ensure!(
             full.into_iter().all(|s| s > 0 && s <= (1 << 24))
@@ -378,7 +378,7 @@ impl NativeEpoch {
             "invalid full film size"
         );
         ensure!(
-            edge > 0 && (1..=NATIVE_EPOCH_FRAMES).contains(&samples),
+            samples > 0 && samples <= layout.frame_limit(),
             "invalid native epoch size"
         );
         ensure!(
@@ -396,10 +396,10 @@ impl NativeEpoch {
             start.checked_add(samples).is_some(),
             "native sample sequence overflow"
         );
-        let cores = full[0].div_ceil(edge) * full[1].div_ceil(edge);
+        let (plan, cores) = layout.plan(samples)?;
         Ok(Self {
             full,
-            plan: Plan::new(full, edge, samples),
+            plan,
             reverse,
             completed: 0,
             samples,
@@ -415,6 +415,15 @@ impl NativeEpoch {
             staging: None,
             stats: Stats::new(cores, core.frame),
         })
+    }
+
+    /// 真实工作窗尺寸与两轴窗数。可据此复核接缝，不以名义核心边长代替。
+    pub fn geometry(&self) -> ([u32; 2], [u32; 2]) {
+        self.plan.geometry()
+    }
+
+    pub fn samples(&self) -> u32 {
+        self.samples
     }
 
     pub fn progress(&self) -> (u64, u64) {
@@ -615,6 +624,17 @@ mod tests {
     #[ignore = "requires a native GPU and storage for real temporal histories"]
     fn native_epoch_matches_2k_with_shifted_light_lists() -> Result<()> {
         compare_locked([2048, 1152], 14, [704, 679, 731], [3, 2])
+    }
+
+    #[test]
+    #[ignore = "需要原生 GPU 与时域历史空间"]
+    fn native_centres_do_not_depend_on_window_stride() -> Result<()> {
+        // 原生中心回归：5 帧时保护带 160，奇数边长 985 产生 1312 宽的工作窗。
+        // 同宽浮点缩放在该宽度会落到半整数的另一侧，必须对照真正的整帧。
+        let full = [2048, 1456];
+        let edges = [985, 1049, 1081];
+        assert_eq!(Plan::new(full, edges[0], 5).geometry().0, [1312; 2]);
+        compare_locked(full, 14, edges, [3, 2])
     }
 
     #[test]
