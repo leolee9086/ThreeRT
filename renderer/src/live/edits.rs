@@ -1216,8 +1216,13 @@ impl LiveCore {
         let keep = (!ch.settings).then(|| self.view.preset.clone());
         let prev_native = ch.settings.then(|| format!("{:?}", self.view.preset.native));
         let Some(view) = ViewState::of(world, &self.presets, keep)? else { return Ok(false) };
+        let old_near = self.sc.base.camera_clip[0];
         self.view = view;
         self.view.write(&mut self.sc.base);
+        // 前景突然消失或重新出现，即使机位没动也不能沿用上一帧的屏幕样本。
+        if old_near != self.sc.base.camera_clip[0] {
+            self.reset_history();
+        }
         if ch.settings {
             self.apply_post();
             self.scene_name = world.settings.name.clone();

@@ -336,7 +336,7 @@ pub struct Changes {
     /// A planet's viewer altitude, the sky otherwise the same (`desc::Sky::Atmosphere::altitude`): re-baked in place
     /// past a step (live/edits.rs `move_altitude`). With `environment`.
     pub altitude: bool,
-    /// The scene camera's depth of field or exposure changed: the view's state, taken again in place (live/edits.rs
+    /// The scene camera's near plane, depth of field or exposure changed: state taken again in place (live/edits.rs
     /// `apply_view`). Not `camera`: a view its host moved stays where it is.
     pub view: bool,
     /// The preset, its overrides or the scene's name changed: what a view takes from them is taken again in place
@@ -1091,11 +1091,10 @@ impl World {
     pub fn set_camera_desc(&mut self, id: u32, c: desc::Camera) -> Result<()> {
         let active = self.settings.camera == Some(id);
         let o = self.objects.get_mut(&id).ok_or_else(|| anyhow!("unknown object {id}"))?;
-        // In place, when it is the scene's camera: a field of view is the view's (as a camera's move: the view takes
-        // it), a depth of field and an exposure are the post passes' (and the kernel's clamp). Nothing is built from a
-        // camera that is not the scene's, nor from near and far; a camera made of another kind of object is a new object.
+        // 视角随场景机位接管宿主导航，近裁只是主射线参数，不应把宿主自由镜头拉回场景机位。
+        // 远端仍使用无限远；非活动机位只存档，切到它时再取参数。
         let (fov, rest) = match &o.kind {
-            Kind::Camera(old) => (old.fov != c.fov, old.dof != c.dof || old.exposure != c.exposure),
+            Kind::Camera(old) => (old.fov != c.fov, old.near != c.near || old.dof != c.dof || old.exposure != c.exposure),
             _ => {
                 mark_structural(&mut self.changes, line!());
                 (false, false)
@@ -1916,6 +1915,18 @@ mod tests {
         w.set_camera_desc(1, cam(30.0, manual(0.0))).unwrap();
         let c = w.take_changes();
         assert!(!c.structural && c.camera && !c.view, "a lens: the view takes it");
+        let mut clipped = cam(30.0, manual(0.0));
+        clipped.near = 2.0;
+        w.set_camera_desc(1, clipped.clone()).unwrap();
+        let c = w.take_changes();
+        assert!(!c.structural && !c.camera && c.view, "近裁只刷新主射线，不接管宿主机位");
+        w.set_camera_desc(1, clipped).unwrap();
+        let mut other = cam(50.0, manual(0.0));
+        other.near = 3.0;
+        w.set_camera_desc(2, other).unwrap();
+        assert!(!w.take_changes().any(), "重复设置与非活动相机均不触发刷新");
+        w.set_camera_desc(1, cam(30.0, manual(0.0))).unwrap();
+        assert!(w.take_changes().view);
         let mut with_dof = cam(30.0, manual(0.0));
         with_dof.dof = Some(serde_json::from_value(serde_json::json!({ "focusDistance": 3, "fStop": 2, "sensorWidth": 36 })).unwrap());
         w.set_camera_desc(1, with_dof).unwrap();
