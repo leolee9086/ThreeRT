@@ -891,6 +891,8 @@ impl LiveCore {
             match r {
                 Ok(()) => {
                     self.edit_ms += t.elapsed().as_secs_f32() * 1e3;
+                    // 增删实例时空槽会被复用，旧的过滤关系不能再按原槽号查表。
+                    self.invalidate_clip_slots();
                     // As after a rebuild: history validated per pixel.
                     self.lit_changed = self.frame.max(1);
                 }

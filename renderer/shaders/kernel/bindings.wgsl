@@ -160,7 +160,7 @@ struct Params {
     live_len: vec4<u32>,   // and the vec4s of refl, motion, direct, lists
     aperture: array<vec4<f32>, 3>,
     film_window: vec4<u32>, // pixel origin and full film dimensions, zero outside tiled capture
-    camera_clip: vec4<f32>, // x：相机前向近面距离，只限制首段，不影响阴影和反弹
+    camera_clip: vec4<f32>, // x：前向近面；y：独立框（0 无、1 全场、2 逐对象）；段首在 word_first[1].w
     execution: vec4<u32>, // x: features, y: approximations, z: fixed sensor reconstruction, w: reserved
     interior_contact: vec4<u32>, // 启用模式、位图相对词偏移、实例数、预检建议
 };

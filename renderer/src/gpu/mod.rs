@@ -276,7 +276,7 @@ pub struct Params {
     pub table_first: [[u32; 4]; 3],
     /// Each stream's first word in the words' heap (`heap::Stream`'s order): the environment's CDF, the procedural
     /// data, the vertex colours, the instances' rows; the triangles' indices, their rows. Then the first vertex that
-    /// moves (the previous positions count from it), -.
+    /// moves (the previous positions count from it). 最后一项是相机独立框段。
     pub word_first: [[u32; 4]; 2],
     /// The merged layout (`KernelBufs::place`): each of group 1's vec4 sections' first vec4 in the tail of its one
     /// buffer (the cache's values, the specular rays, the motion vectors, the direct light; the light lists), and
@@ -686,6 +686,8 @@ impl Uploaded {
         for (k, at) in first.iter().enumerate().take(6) {
             p.word_first[k / 4][k % 4] = *at;
         }
+        // 保留 [1].z 的原有语义。前面的段扩容后，框表也会随之移动。
+        p.word_first[1][3] = first[Stream::CameraClips.index()];
     }
 }
 
@@ -1786,7 +1788,7 @@ impl Gpu {
         let index_bytes = (ix.indices.len() + room_tris) * 12;
         // The cutouts' maps: as they are (an edit's cutout has none: cutout.rs).
         let maps: &[u8] = bytemuck::cast_slice(&scene.cutout_maps);
-        let sizes = |room: usize| [(env_cdf.len() * 4) as u64, ((head + blob_words + room) * 4) as u64, color_bytes as u64, row_bytes as u64, index_bytes as u64, maps.len() as u64];
+        let sizes = |room: usize| [(env_cdf.len() * 4) as u64, ((head + blob_words + room) * 4) as u64, color_bytes as u64, row_bytes as u64, index_bytes as u64, maps.len() as u64, 0];
         let (used, limit) = (Heap::<Stream>::size_for(&sizes(0)), self.device.limits().max_storage_buffer_binding_size as u64);
         if used > limit {
             return Err(anyhow!("procedural geometry: {} MB of data, more than this device binds in one buffer ({} MB)", used >> 20, limit >> 20));

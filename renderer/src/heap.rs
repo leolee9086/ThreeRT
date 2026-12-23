@@ -79,10 +79,12 @@ pub enum Stream {
     Indices,
     /// The cutouts' maps (cutout.rs): a word a triangle of each cutout section, then the maps' cells.
     Cutouts,
+    /// 相机独立框：两词目录、按对象槽的半开区间、框号和每框六行。
+    CameraClips,
 }
 
 impl Section for Stream {
-    const COUNT: usize = 6;
+    const COUNT: usize = 7;
     const UNIT: u64 = 4;
     const LABEL: &'static str = "words";
     fn index(self) -> usize {

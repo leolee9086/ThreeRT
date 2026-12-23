@@ -50,6 +50,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use web_time::Instant;
 
+mod camera_clips;
 mod edits;
 mod surface_edit;
 pub use surface_edit::{Coating, SurfaceId, SurfaceFactors, SurfaceState};

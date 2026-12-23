@@ -228,7 +228,7 @@ fn camera_tmin(d: vec3<f32>) -> f32 {
 }
 fn trace_segment(o: vec3<f32>, d: vec3<f32>, primary: bool) -> Hit {
     let start = select(0.0, camera_tmin(d), primary);
-    @if(hwrt) { return trace_interval(o, d, start, INF, TRACE_CLOSEST); }
+    @if(hwrt) { return trace_interval(o, d, start, INF, TRACE_CLOSEST, primary && P.camera_clip.y != 0.0); }
     @if(!hwrt) {
         var h = trace(o + start * d, d, INF, TRACE_CLOSEST);
         if (h.tri != 0xffffffffu) { h.t += start; }
@@ -558,7 +558,8 @@ fn guides(
     // Workgroup-uniform rotating sentinel (`gcd(8, 11) = 1` across the 8 Halton jitter phases) keeps SIMD waves 100%
     // coherent while visiting sub-pixel wires that slip between the 4 enclosing unjittered traced centers.
     let sentinel_wg = (((wg.x * 3u + wg.y * 5u + (P.size.z >> 4u)) % 11u) == 0u);
-    let adapt_coh = adapt && P.cam_right.w <= 0.0 && iw > 0u && ih > 0u && first_len() >= 2u * iw * ih && !(sentinel_wg && P.counts2.x == 0u);
+    // 同一三角形内可能跨过裁剪面，四个邻点均为天空也不能排除细小的保留区。
+    let adapt_coh = adapt && P.camera_clip.y == 0.0 && P.cam_right.w <= 0.0 && iw > 0u && ih > 0u && first_len() >= 2u * iw * ih && !(sentinel_wg && P.counts2.x == 0u);
     let tc = (vec2<f32>(gid.xy) + vec2<f32>(jx, jy)) * scale_xy;
     let f0 = vec2<i32>(floor(tc - 0.5));
     let c_px = vec2<i32>(floor(tc));
@@ -888,7 +889,7 @@ fn guides(
     var lower = 0.0;
     var blocked = false;
     while (lower < distance_m) {
-        let h = trace_interval(x, l, lower, distance_m, TRACE_CLOSEST);
+        let h = trace_interval(x, l, lower, distance_m, TRACE_CLOSEST, false);
         if (h.tri == 0xffffffffu) { break; }
         if (is_proc(h) || h.t < lower) { return vec3<f32>(0.0); }
         let face = optical_candidate(h, l);
@@ -1105,7 +1106,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // 比自交区间还短的自由程仍是真实碰撞，不能提交反向区间。
             @if(hwrt) {
                 if (segment_min == 0.0 || has(F_MASKED) || has(F_IGLASS) || has(F_PROC) || rays_off) {
-                    hit = trace_interval(o,d,segment_min,flight_limit,TRACE_CLOSEST);
+                    hit = trace_interval(o,d,segment_min,flight_limit,TRACE_CLOSEST,false);
                 } else {
                     // 同距候选不能提前确认，否则硬件可能剔除另一个接触面。
                     var rq: ray_query;

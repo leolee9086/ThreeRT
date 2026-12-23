@@ -5,10 +5,33 @@
 // triangles one by one. instance_custom_data holds the instance's record.
 @if(hwrt) @group(0) @binding(19) var acc: acceleration_structure;
 
-@if(hwrt) fn trace(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mode: u32) -> Hit {
-    return trace_interval(o, d, 0.0, tmax_in, mode);
+// 框表经过 CPU 校验。先减世界原点再乘逆基，与光栅和拾取使用同一局部坐标。
+@if(hwrt) fn camera_clip_row(k: u32) -> vec3<f32> {
+    return bitcast<vec3<f32>>(vec3<u32>(words[k], words[k + 1u], words[k + 2u]));
 }
-@if(hwrt) fn trace_interval(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32, mode: u32) -> Hit {
+@if(hwrt) fn camera_keeps(inst: u32, p: vec3<f32>) -> bool {
+    let base = P.word_first[1].w;
+    var span = base + 2u;
+    if (P.camera_clip.y > 1.0) { span += 2u * instance_at(inst).info.y; }
+    let end = words[span + 1u];
+    let refs = base + words[base];
+    let rows = base + words[base + 1u];
+    for (var i = words[span]; i < end; i++) {
+        let k = rows + 24u * words[refs + i];
+        let delta = p - camera_clip_row(k);
+        let local = vec3<f32>(dot(delta, camera_clip_row(k + 4u)),
+                              dot(delta, camera_clip_row(k + 8u)),
+                              dot(delta, camera_clip_row(k + 12u)));
+        // 接触边界保留。所有命中的过滤器取交集。
+        if (any(local < camera_clip_row(k + 16u)) || any(local > camera_clip_row(k + 20u))) { return false; }
+    }
+    return true;
+}
+
+@if(hwrt) fn trace(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mode: u32) -> Hit {
+    return trace_interval(o, d, 0.0, tmax_in, mode, false);
+}
+@if(hwrt) fn trace_interval(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32, mode: u32, clipped: bool) -> Hit {
     // Ray tracing off (pathtrace.wgsl `rays_off`): past the camera ray, every ray misses.
     if (rays_off) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u); }
     let mask = select(0xffu, 1u, mode == TRACE_SHADOW);
@@ -64,7 +87,7 @@
     var hole = false;
     for (var k = 0u; k < steps + u32(any); k++) {
         // 遮罩图走原始区间，第一次就返回；仅有序模式逐步缩短区间。
-        let h = trace_opaque(select(o + d * t0, o, single), d, select(max(tmin - t0, 0.0), tmin, single), tmax_in - t0, mask, first, by_maps);
+        let h = trace_opaque(select(o + d * t0, o, single), d, select(max(tmin - t0, 0.0), tmin, single), tmax_in - t0, mask, first, by_maps, clipped);
         if (single) {
             if (by_maps && h.tri == 0xffffffffu && map_hole) { shadow_hole = true; }
             return h;
@@ -98,18 +121,19 @@
 // it and passed where the map says a hole (`map_hole`): a section without maps is flagged opaque and stops the ray,
 // as every cutout stopped such a ray before there were maps.
 @if(hwrt) var<private> map_hole: bool;
-@if(hwrt) fn trace_opaque(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32, mask: u32, any: bool, by_maps: bool) -> Hit {
+@if(hwrt) fn trace_opaque(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32, mask: u32, any: bool, by_maps: bool, clipped: bool) -> Hit {
     hit_row = NO_ROW;
     @if(strict) if (ray_bad(o, d, tmax_in)) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u); }
     var rq: ray_query;
-    let flags = select(RAY_FLAG_FORCE_OPAQUE, RAY_FLAG_NONE, by_maps) | select(RAY_FLAG_NONE, RAY_FLAG_TERMINATE_ON_FIRST_HIT, any);
+    let opacity = select(RAY_FLAG_FORCE_OPAQUE, RAY_FLAG_NONE, by_maps);
+    let flags = select(opacity, RAY_FLAG_FORCE_NO_OPAQUE, clipped) | select(RAY_FLAG_NONE, RAY_FLAG_TERMINATE_ON_FIRST_HIT, any);
     rayQueryInitialize(&rq, acc, RayDesc(flags, mask, tmin, tmax_in, o, d));
     // 固定 View 在发布场景前拒绝程序几何；透明三角形的候选确认仍须保留。
     @if(!runtime_view) var pg = GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0));
     @if(!runtime_view) var pprim = 0u;
     @if(runtime_view) let triangles_only = true;
     @if(!runtime_view) let triangles_only = !has(F_PROC);
-    if (triangles_only && !(has(F_MASKED) && by_maps)) {
+    if (triangles_only && !clipped && !(has(F_MASKED) && by_maps)) {
         rayQueryProceed(&rq);
     } else {
         // Procedural boxes come up as candidates although the query forces opacity (that applies to triangles; checked
@@ -119,8 +143,11 @@
         while (rayQueryProceed(&rq)) {
             let c = rayQueryGetCandidateIntersection(&rq);
             if (c.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
-                // (A cutout's, of a ray by the maps: no other triangle and no other ray comes here.)
-                if (cutout_mapped(instance_at(c.instance_custom_data).info.w, c.geometry_index, c.primitive_index, c.barycentrics.x, c.barycentrics.y) != 0) {
+                // 框外候选不缩短查询区间，也不消耗透明遮罩的有序推进次数。
+                // 框内最近命中的 alpha 测试仍由外层 trace_interval 按原顺序完成。
+                if (clipped) {
+                    if (camera_keeps(c.instance_custom_data, o + d * c.t)) { rayQueryConfirmIntersection(&rq); }
+                } else if (cutout_mapped(instance_at(c.instance_custom_data).info.w, c.geometry_index, c.primitive_index, c.barycentrics.x, c.barycentrics.y) != 0) {
                     rayQueryConfirmIntersection(&rq);
                 } else {
                     map_hole = true;

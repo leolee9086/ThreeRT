@@ -128,7 +128,7 @@ fn cache_tap_visible(p: vec3<f32>, ng: vec3<f32>, tap: vec3<f32>, q: vec3<i32>, 
         }
         @if(!runtime_view) {
             let saved_row = hit_row;
-            let h = trace_opaque(origin, delta / dist, 0.0, dist, 0xffu, true, false);
+            let h = trace_opaque(origin, delta / dist, 0.0, dist, 0xffu, true, false, false);
             hit_row = saved_row;
             return h.tri == 0xffffffffu;
         }
