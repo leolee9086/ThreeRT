@@ -92,8 +92,23 @@ pub struct Clip {
     pub duration: f32,
 }
 
-/// A glTF file with its primitives decoded and its clips (on first use).
+mod local;
+pub use local::{FaceSelection, MeshChoice, MeshViews};
+
+/// 一个注册视图。原库和任务视图共用只读解码结果，只有派生编号属于当前视图。
 pub struct Model {
+    source: Arc<ModelSource>,
+    views: HashMap<String, local::Variant>,
+}
+
+// 保留 model.gltf 的只读访问，视图不能改写共享源。
+impl std::ops::Deref for Model {
+    type Target = ModelSource;
+    fn deref(&self) -> &ModelSource { &self.source }
+}
+
+/// A glTF file with its primitives decoded and its clips (on first use).
+pub struct ModelSource {
     pub gltf: ModelData,
     /// In the order the renderer emits them (depth first, as before posing existed).
     prims: Vec<Prim>,
@@ -106,6 +121,7 @@ pub struct Model {
 }
 
 /// A triangle of a posed model, in world space.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModelTri {
     pub p: [Vec3; 3],
     pub n: [Vec3; 3],
@@ -253,7 +269,8 @@ impl Model {
                 names.entry(name.to_string()).or_insert(n.index());
             }
         }
-        Ok(Model { gltf, prims, local_meshes, parents, names, clips: Mutex::new(HashMap::new()) })
+        let source = ModelSource { gltf, prims, local_meshes, parents, names, clips: Mutex::new(HashMap::new()) };
+        Ok(Model { source: Arc::new(source), views: HashMap::new() })
     }
 
     /// Whether the file can be posed (has skins or animations).
@@ -507,6 +524,7 @@ impl Model {
     pub fn used_materials(&self, only: Option<&[String]>) -> Vec<Option<usize>> {
         if let Some(index) = &self.local_meshes {
             let Some([key]) = only else { return vec![] };
+            if let Some(view) = self.views.get(key) { return view.materials.clone(); }
             let Some(span) = index.get(key) else { return vec![] };
             let mut seen = std::collections::HashSet::new();
             return self.prims[span.clone()].iter().filter_map(|p| seen.insert(p.material).then_some(p.material)).collect();
@@ -558,8 +576,17 @@ impl Model {
         let (prims, placement) = if let Some(index) = &self.local_meshes {
             anyhow::ensure!(pose.is_none(), "静态网格库不接收动画");
             let Some([key]) = only else { return Err(anyhow!("请指定一个局部网格")) };
+            if let Some(view) = self.views.get(key) { return Ok(view.triangles(self, world)); }
             let span = index.get(key).ok_or_else(|| anyhow!("未知局部网格 {key}"))?;
-            (&self.prims[span.clone()], None)
+            let local = &self.prims[span.clone()];
+            if world == Mat4::IDENTITY {
+                let mut out = Vec::with_capacity(local.iter().map(|p| p.indices.len() / 3).sum());
+                for p in local {
+                    out.extend(p.indices.as_chunks::<3>().0.iter().map(|&t| local::local_triangle(p, t)));
+                }
+                return Ok(out);
+            }
+            (local, None)
         } else {
             (&self.prims[..], Some((self.globals(pose)?, doc.nodes().collect::<Vec<_>>())))
         };
@@ -681,7 +708,7 @@ mod tests {
 
     /// A rigid model: node "arm" (animated: 0 -> 2 m up over 1 s) holding "hand" (a triangle, 1 m along x), and a
     /// static "base" (the same triangle 5 m along z).
-    const RIGID: &str = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,2]}],"nodes":[{"name":"arm","children":[1]},{"name":"hand","mesh":0,"translation":[1,0,0]},{"name":"base","mesh":0,"translation":[0,0,5]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"buffers":[{"byteLength":76,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAIAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAA=="}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6},{"buffer":0,"byteOffset":44,"byteLength":8},{"buffer":0,"byteOffset":52,"byteLength":24}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"},{"bufferView":2,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},{"bufferView":3,"componentType":5126,"count":2,"type":"VEC3"}],"animations":[{"name":"move","channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":2,"output":3,"interpolation":"LINEAR"}]}]}"#;
+    pub(super) const RIGID: &str = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,2]}],"nodes":[{"name":"arm","children":[1]},{"name":"hand","mesh":0,"translation":[1,0,0]},{"name":"base","mesh":0,"translation":[0,0,5]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"buffers":[{"byteLength":76,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAIAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAA=="}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6},{"buffer":0,"byteOffset":44,"byteLength":8},{"buffer":0,"byteOffset":52,"byteLength":24}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"},{"bufferView":2,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},{"bufferView":3,"componentType":5126,"count":2,"type":"VEC3"}],"animations":[{"name":"move","channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":2,"output":3,"interpolation":"LINEAR"}]}]}"#;
 
     #[test]
     fn local_mesh_is_shared_and_placed_once() {
@@ -767,7 +794,7 @@ mod tests {
     #[test]
     fn a_mirrored_placement_changes_an_authored_tangents_hand() {
         let mut m = Model::new(gltf::import_slice(RIGID.as_bytes()).unwrap()).unwrap();
-        for p in &mut m.prims {
+        for p in &mut Arc::get_mut(&mut m.source).unwrap().prims {
             p.tangents = Some(vec![[1.0, 0.0, 0.0, 1.0]; p.positions.len()]);
         }
         let hand = |t: &ModelTri| t.tangent.unwrap()[0].1;
@@ -804,7 +831,7 @@ mod tests {
         let mut rigid = Model::new(gltf::import_slice(RIGID.as_bytes()).unwrap()).unwrap();
         // (Every vertex a tangent that is no other's, so a corner that took another vertex's is seen.)
         for m in [&mut arm, &mut blend, &mut rigid] {
-            for p in &mut m.prims {
+            for p in &mut Arc::get_mut(&mut m.source).unwrap().prims {
                 p.tangents = Some((0..p.positions.len()).map(|i| Vec3::new(1.0, 0.1 * i as f32, 0.03 * i as f32).normalize().extend(1.0).to_array()).collect());
             }
         }
@@ -833,11 +860,11 @@ mod tests {
         }
         assert_eq!(seen, 36 + 648 + 12, "corners compared");
         // A vertex whose tangent has no hand has none: its corners do not say they have one, the others do.
-        rigid.prims[0].tangents.as_mut().unwrap()[0] = [0.0; 4];
+        Arc::get_mut(&mut rigid.source).unwrap().prims[0].tangents.as_mut().unwrap()[0] = [0.0; 4];
         let says: Vec<bool> = rigid.skin_source(None, None).unwrap().iter().flatten().map(|c| c.t[3].to_bits() & CORNER_TANGENT != 0).collect();
         let without = rigid.prims.iter().enumerate().map(|(k, p)| if k == 0 { p.indices.iter().filter(|&&v| v == 0).count() } else { 0 }).sum::<usize>();
         assert_eq!((says.iter().filter(|s| !**s).count(), without > 0), (without, true), "the corners at the vertex without a tangent");
-        rigid.prims[0].tangents.as_mut().unwrap()[0] = [1.0, 0.0, 0.0, 1.0];
+        Arc::get_mut(&mut rigid.source).unwrap().prims[0].tangents.as_mut().unwrap()[0] = [1.0, 0.0, 0.0, 1.0];
         // A model's triangles a node (`node_triangles`) are `triangles`', their tangents a corner each too.
         for a in [None, Some(pose("move", 0.5))] {
             let (by_node, whole) = (rigid.node_triangles(Mat4::IDENTITY, a.as_ref(), &|_| true, false).unwrap(), rigid.triangles(Mat4::IDENTITY, None, a.as_ref()).unwrap());

@@ -1363,6 +1363,16 @@ impl HostModel {
         Self::publish(skin::Model::decode(data, local_meshes)?)
     }
 
+    /// 以原始局部网格库为源，构建仅属于本次任务的新网格编号。
+    pub fn mesh_views(&self) -> Result<skin::MeshViews> {
+        skin::MeshViews::new(&self.model)
+    }
+
+    /// 全部实例求值完成后只注册一次；同库的未改实例仍使用原编号和同一份材质。
+    pub fn register_views(views: skin::MeshViews) -> Result<Self> {
+        Self::publish(views.finish())
+    }
+
     fn publish(model: skin::Model) -> Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let key = format!("threert-host-{}.glb", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
