@@ -1100,6 +1100,9 @@ impl LiveCore {
         self.rays
     }
 
+    /// 只读回实际生效的背景曝光，供冻结机位场景使用。
+    pub fn background_ev(&self) -> f32 { self.background_ev }
+
     /// Exposure compensation of camera misses, in stops. Does not rebake the lighting map.
     pub fn set_background_ev(&mut self, ev: f32) {
         if ev.is_finite() && self.background_ev != ev {

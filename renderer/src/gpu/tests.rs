@@ -4,6 +4,30 @@ use super::compiler::{guard_limit, kernel_checks_of, writes_field, RECORDS};
 use super::effects::{LeafJob, SkinJob, SKIN_BLOCK, SKIN_ROW};
 use super::*;
 
+/// 真设备上比较身份而非只验证分支能构造。可写的离线绑定和流纹理不能指回原世界。
+#[test]
+#[ignore = "需要支持硬件光追的显卡"]
+fn independent_scene_reuses_device_not_writable_state() -> Result<()> {
+    use std::sync::Arc;
+    let a = Gpu::new_with(GpuOptions { pipelines: PipelineMode::SceneIndependent, ..GpuOptions::from_env() })?;
+    a.streams.lock().unwrap().insert("source".into(), Arc::new(image::RgbaImage::new(1, 1)));
+    let mut b = a.for_scene();
+    assert_eq!(a.device, b.device);
+    assert_eq!(a.queue, b.queue);
+    assert!(Arc::ptr_eq(&a.transfer_gate, &b.transfer_gate));
+    assert!(Arc::ptr_eq(&a.pipelines, &b.pipelines));
+    let (x, y) = (a.scene_independent().unwrap(), b.scene_independent().unwrap());
+    assert!(Arc::ptr_eq(&x.post, &y.post));
+    assert_eq!(x.main, y.main);
+    assert_ne!(a.no_live, b.no_live);
+    assert!(b.streams.lock().unwrap().is_empty());
+    b.approx ^= 1;
+    assert_ne!(a.approx, b.approx);
+    drop(a);
+    b.device.poll(wgpu::PollType::wait_indefinitely())?;
+    Ok(())
+}
+
 /// 仅计算实际 WESL 生成模块中的静态调用路径；不展开循环，也不等同于驱动机器码。
 #[test]
 fn scene_independent_call_sites() {

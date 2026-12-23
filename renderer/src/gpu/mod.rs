@@ -81,6 +81,7 @@ impl PipelineTier {
 }
 
 /// 场景无关管线集。只依赖设备能力，场景和输出尺寸在绘制时传入。
+#[derive(Clone)]
 pub(crate) struct SceneIndependentPipelines {
     skin: wgpu::ComputePipeline,
     pub(crate) post: std::sync::Arc<crate::live::Passes>,
@@ -1162,6 +1163,64 @@ impl Gpu {
             PipelineMode::OnDemand => {}
         }
         Ok(gpu)
+    }
+
+    /// 同一设备上的独立场景。共享只读布局、管线、编译缓存和队列传输门，
+    /// 不复制上一场景的纹理页、动态纹理、程序几何或写入中的计数器。
+    /// 调用方仍须为新场景创建自己的 LiveCore 和历史。
+    pub fn for_scene(&self) -> Self {
+        // 非实时入口也会写循环保护计数。只共享布局，不共享其绑定的缓冲。
+        let no_live_bufs = KernelBufs::new(&self.device, self.merged, self.guard_room(), self.is_native_tier(), 1, [64; 5]);
+        let no_live = live_bind_group(&self.device, &self.live_layout, &no_live_bufs, false);
+        let no_live_tl = self.tl_live_layout.as_ref().map(|layout| live_bind_group(&self.device, layout, &no_live_bufs, true));
+        Self {
+            scene_independent: self.scene_independent.clone(),
+            instance: self.instance.clone(),
+            adapter: self.adapter.clone(),
+            timestamps: self.timestamps,
+            tier: self.tier,
+            subgroups: self.subgroups,
+            max_stage_storage_buffers: self.max_stage_storage_buffers,
+            #[cfg(dlss)]
+            dlss_sdk: self.dlss_sdk.clone(),
+            #[cfg(dlss)]
+            dlss_rr: self.dlss_rr,
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            adapter_info: self.adapter_info.clone(),
+            whole_tables: self.whole_tables,
+            switches: self.switches,
+            approx: self.approx,
+            approx_default: self.approx_default,
+            pipeline_cache: self.pipeline_cache.clone(),
+            transfer_gate: self.transfer_gate.clone(),
+            source: self.source.clone(),
+            base_kernel: self.base_kernel.clone(),
+            merged: self.merged,
+            modules: self.modules.clone(),
+            pipeline_layout: self.pipeline_layout.clone(),
+            pipelines: self.pipelines.clone(),
+            warming: self.warming.clone(),
+            layout: self.layout.clone(),
+            live_layout: self.live_layout.clone(),
+            no_live,
+            no_live_bufs,
+            no_grid_view: self.no_grid_view.clone(),
+            grid_layout: self.grid_layout.clone(),
+            fill: self.fill.clone(),
+            weigh: self.weigh.clone(),
+            hwrt: self.hwrt,
+            pages: Default::default(),
+            streams: Default::default(),
+            tl_layout: self.tl_layout.clone(),
+            tl_pipeline_layout: self.tl_pipeline_layout.clone(),
+            tl_live_layout: self.tl_live_layout.clone(),
+            no_live_tl,
+            tl_pipelines: self.tl_pipelines.clone(),
+            kernel_passes: self.kernel_passes.clone(),
+            proc_cache: Default::default(),
+            proc_blases: Default::default(),
+        }
     }
 
     /// Whether this device runs on `PipelineTier::Native` (unconstrained by the browser 8-storage-buffer baseline).
