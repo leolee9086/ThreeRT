@@ -10,9 +10,12 @@
     return bitcast<vec3<f32>>(vec3<u32>(words[k], words[k + 1u], words[k + 2u]));
 }
 @if(hwrt) fn camera_keeps(inst: u32, p: vec3<f32>) -> bool {
+    let instance = instance_at(inst);
+    // 已按所有适用的框精确裁过。二次浮点裁切会在共面边界产生缝隙。
+    if ((bitcast<u32>(instance.n1.w) & INST_CAMERA_ONLY) != 0u) { return true; }
     let base = P.word_first[1].w;
     var span = base + 2u;
-    if (P.camera_clip.y > 1.0) { span += 2u * instance_at(inst).info.y; }
+    if (P.camera_clip.y > 1.0) { span += 2u * instance.info.y; }
     let end = words[span + 1u];
     let refs = base + words[base];
     let rows = base + words[base + 1u];
@@ -31,10 +34,11 @@
 @if(hwrt) fn trace(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mode: u32) -> Hit {
     return trace_interval(o, d, 0.0, tmax_in, mode, false);
 }
-@if(hwrt) fn trace_interval(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32, mode: u32, clipped: bool) -> Hit {
+@if(hwrt) fn trace_interval(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32, mode: u32, primary: bool) -> Hit {
     // Ray tracing off (pathtrace.wgsl `rays_off`): past the camera ray, every ray misses.
     if (rays_off) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u); }
-    let mask = select(0xffu, 1u, mode == TRACE_SHADOW);
+    let clipped = primary && P.camera_clip.y != 0.0;
+    let mask = select(select(RAY_TRANSPORT, RAY_CAMERA, primary), 1u, mode == TRACE_SHADOW);
     let any = mode != TRACE_CLOSEST;
     // 固定管线的掩码来自帧参数，不能指望编译器删除独立的不透明查询。
     // 让它复用有序遍历的第一次查询，按原始区间返回，不做遮罩或玻璃判断。

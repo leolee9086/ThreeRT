@@ -290,8 +290,22 @@ pub const INST_DEFORMS: u32 = 64;
 /// Its mesh is a particle system's (`ParticleSystem::mesh`): a quad a particle, and an object a particle from the
 /// record's on (a hit's object is its triangle's index in the mesh / 2 past it).
 pub const INST_PARTICLES: u32 = 128;
+/// 三角形实例供相机直接观察，跳过二次光、阴影和主动发光采样。
+/// 可见域属于实例而非材质；不同域仍可共享同一 PBR 材质。
+pub const INST_CAMERA_ONLY: u32 = 256;
+
+pub fn mesh_bits(rows: &mut [Row], camera_only: bool) -> u32 {
+    let bits = rows_bits(rows);
+    if !camera_only {
+        return bits;
+    }
+    for row in rows {
+        row[3] |= ROW_UNSAMPLED;
+    }
+    bits | INST_CAMERA_ONLY
+}
 /// Every bit of n1.w that is the instance's own, not a unit's.
-pub const INST_BITS: u32 = INST_MIRRORED | INST_CUTOUT | INST_GLASS | INST_DEFORMS | INST_PARTICLES;
+pub const INST_BITS: u32 = INST_MIRRORED | INST_CUTOUT | INST_GLASS | INST_DEFORMS | INST_PARTICLES | INST_CAMERA_ONLY;
 
 /// Whether a placement mirrors what it places (a negative determinant).
 pub fn mirrors(w: Mat4) -> bool {
@@ -1822,10 +1836,10 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                     objects.extend_from_slice(&object_row(pivot, if unseen { 0.0 } else { n.power }, size, n.custom, [1.0; 3])[..stride]);
                     retained.edits_meshes |= *own_blas || n.driven;
                     *retained.proxy(*id) = Proxy { object: Some(oi), card: None, draw: Draw::Instance(InstanceRef { instance: instances.len() as u32, mesh: MeshKind::Own, moves: n.driven || w.movable(*id) }) };
-                    let mine = section_rows(meshes[mesh as usize].sections(&sections), if grouped { &gpu_mats } else { std::slice::from_ref(&mat) }, &materials);
+                    let mut mine = section_rows(meshes[mesh as usize].sections(&sections), if grouped { &gpu_mats } else { std::slice::from_ref(&mat) }, &materials);
                     check_mesh_interiors(&meshes[mesh as usize], &sections, &pool_tris, &mine, &materials)
                         .with_context(|| format!("对象 {} 几何 {geometry}", n.name))?;
-                    instances.push(Instance { mesh, world: m, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
+                    instances.push(Instance { mesh, world: m, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: mesh_bits(&mut mine, n.camera_only), prev: 0, verts: 0 });
                     rows.extend(mine);
                 }
             }

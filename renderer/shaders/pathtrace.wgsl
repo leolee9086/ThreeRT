@@ -228,7 +228,7 @@ fn camera_tmin(d: vec3<f32>) -> f32 {
 }
 fn trace_segment(o: vec3<f32>, d: vec3<f32>, primary: bool) -> Hit {
     let start = select(0.0, camera_tmin(d), primary);
-    @if(hwrt) { return trace_interval(o, d, start, INF, TRACE_CLOSEST, primary && P.camera_clip.y != 0.0); }
+    @if(hwrt) { return trace_interval(o, d, start, INF, TRACE_CLOSEST, primary); }
     @if(!hwrt) {
         var h = trace(o + start * d, d, INF, TRACE_CLOSEST);
         if (h.tri != 0xffffffffu) { h.t += start; }
@@ -1111,7 +1111,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // 同距候选不能提前确认，否则硬件可能剔除另一个接触面。
                     var rq: ray_query;
                     hit_row = NO_ROW;
-                    rayQueryInitialize(&rq,acc,RayDesc(RAY_FLAG_FORCE_NO_OPAQUE,0xffu,0.0,flight_limit,o,d));
+                    rayQueryInitialize(&rq,acc,RayDesc(RAY_FLAG_FORCE_NO_OPAQUE,RAY_TRANSPORT,0.0,flight_limit,o,d));
                     while (rayQueryProceed(&rq)) {
                         let cand = rayQueryGetCandidateIntersection(&rq);
                         if (cand.kind != RAY_QUERY_INTERSECTION_TRIANGLE) { continue; }

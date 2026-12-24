@@ -149,6 +149,7 @@ impl DynamicSky {
 pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &Path, w: u32, h: u32, targets: &Targets) -> Result<(LoadedScene, ViewState, Environment)> {
     let t0 = Instant::now();
     let mut sc = scene::build(world, assets, presets, None)?;
+    anyhow::ensure!(g.hwrt || !sc.instances.iter().any(|i| i.bits & scene::INST_CAMERA_ONLY != 0), "相机独占网格需要硬件光追");
     sc.width = w;
     sc.height = h;
     // Emitters its edits add get a light-tree subtree of their own (ROADMAP § 6 step 4).

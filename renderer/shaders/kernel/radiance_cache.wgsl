@@ -122,13 +122,13 @@ fn cache_tap_visible(p: vec3<f32>, ng: vec3<f32>, tap: vec3<f32>, q: vec3<i32>, 
             let dir = delta / dist;
             @if(strict) if (ray_bad(origin, dir, dist)) { return true; }
             var rq: ray_query;
-            rayQueryInitialize(&rq, acc, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0xffu, 0.0, dist, origin, dir));
+            rayQueryInitialize(&rq, acc, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, RAY_TRANSPORT, 0.0, dist, origin, dir));
             rayQueryProceed(&rq);
             return rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE;
         }
         @if(!runtime_view) {
             let saved_row = hit_row;
-            let h = trace_opaque(origin, delta / dist, 0.0, dist, 0xffu, true, false, false);
+            let h = trace_opaque(origin, delta / dist, 0.0, dist, RAY_TRANSPORT, true, false, false);
             hit_row = saved_row;
             return h.tri == 0xffffffffu;
         }

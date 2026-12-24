@@ -489,7 +489,7 @@ pub(super) fn place_instance(cx: &mut Placing, record: usize, inst: &mut scene::
         cx.gpu_instances.resize(record + 1, scene::GpuInstance::default());
     }
     cx.gpu_instances[record] = gpu;
-    cx.top.place(record, inst.mesh, inst.world, inst.cast_shadow, inst.hidden || scene::rows_empty(mine, &cx.tables.materials));
+    cx.top.place(record, inst.mesh, inst.world, gpu::mesh_mask(inst.bits, inst.cast_shadow, inst.hidden || scene::rows_empty(mine, &cx.tables.materials)));
     if cx.instances.len() <= record {
         cx.instances.resize(record + 1, scene::Instance { name: String::new(), hidden: true, ..inst.clone() });
     }
@@ -729,6 +729,7 @@ impl LiveCore {
     /// rebuild.
     pub fn commit(&mut self, world: &mut World) -> Result<bool> {
         scene::validate_interiors(world, true)?;
+        anyhow::ensure!(self.g.hwrt || !world.changes.added.iter().any(|id| world.objects.get(id).is_some_and(|o| o.camera_only)), "相机独占网格需要硬件光追");
         self.cpu_skin_ms = 0.0;
         self.cpu_upload_ms = 0.0;
         self.gpu_blas_ms = 0.0;
@@ -1458,7 +1459,7 @@ impl LiveCore {
                     }
                     (inst.hidden, inst.masked) = (unseen, unseen);
                     let empty = scene::instance_empty(inst, &self.sc.meshes, &self.sc.rows, &self.sc.tables.materials);
-                    top.moved(r, w, Some((inst.cast_shadow, unseen || empty)));
+                    top.moved(r, w, Some(gpu::mesh_mask(inst.bits, inst.cast_shadow, unseen || empty)));
                     build.instances = true;
                     changes.powers.insert(k);
                     self.weigh_run(r as u32, false);
@@ -1480,7 +1481,7 @@ impl LiveCore {
                         let Some(inst) = self.sc.instances.get_mut(r as usize) else { return false };
                         (inst.hidden, inst.masked) = (unseen, unseen);
                         let empty = scene::instance_empty(inst, &self.sc.meshes, &self.sc.rows, &self.sc.tables.materials);
-                        top.moved(r as usize, inst.world, Some((inst.cast_shadow, unseen || empty)));
+                        top.moved(r as usize, inst.world, Some(gpu::mesh_mask(inst.bits, inst.cast_shadow, unseen || empty)));
                     }
                     build.instances = true;
                     changes.powers.insert(k);
@@ -1540,7 +1541,7 @@ impl LiveCore {
             let flipped = inst.hidden != unseen;
             (inst.hidden, inst.masked) = (unseen, unseen);
             let empty = scene::instance_empty(inst, &self.sc.meshes, &self.sc.rows, &self.sc.tables.materials);
-            top.moved(i as usize, w, Some((inst.cast_shadow, unseen || empty)));
+            top.moved(i as usize, w, Some(gpu::mesh_mask(inst.bits, inst.cast_shadow, unseen || empty)));
             self.inst_moving.push(i);
             if flipped {
                 self.flipped.push(node);
@@ -1934,14 +1935,14 @@ impl LiveCore {
             }
             let Some(top) = top.as_mut() else { return Err("software traversal".into()) };
             // (Its rows' bits; whether its mesh deforms is its own.)
-            (inst.bits, inst.cast_shadow) = (bits | inst.bits & scene::INST_DEFORMS, cast);
+            (inst.bits, inst.cast_shadow) = (bits | inst.bits & (scene::INST_DEFORMS | scene::INST_CAMERA_ONLY), cast);
             up.words.write(q, Stream::Rows, (at * 16) as u64, bytemuck::cast_slice(mine));
             let old = gpu_instances[r];
             let mut rec = top.record(inst.gpu(old.info[0]), inst.mesh, cast);
             rec.p = old.p;
             gpu_instances[r] = rec;
             up.heap.write(q, Table::Instances, r as u64 * size, bytemuck::bytes_of(&rec));
-            top.moved(r, inst.world, Some((cast, inst.hidden || empty)));
+            top.moved(r, inst.world, Some(gpu::mesh_mask(inst.bits, cast, inst.hidden || empty)));
             build.instances = true;
         }
         Ok(())
@@ -2297,7 +2298,7 @@ impl LiveCore {
                 let edited = if e[0][3] != entry[0][3] { now } else { e[1][3] };
                 e.copy_from_slice(&entry[..st]);
                 e[1][3] = edited;
-                top.moved(rec0 + i, wm, Some((casts, hidden || empty)));
+                top.moved(rec0 + i, wm, Some(gpu::instance_mask(casts, hidden || empty)));
             }
             let q = &self.g.queue;
             sc.up.heap.write(q, Table::Instances, (rec0 * size) as u64, bytemuck::cast_slice(&sc.gpu_instances[rec0..rec0 + cap]));
@@ -2422,7 +2423,7 @@ impl LiveCore {
                 self.sc.gpu_instances[i as usize] = r;
                 (ilo, ihi) = (ilo.min(i as usize), ihi.max(i as usize + 1));
                 let empty = scene::instance_empty(inst, &self.sc.meshes, &self.sc.rows, &self.sc.tables.materials);
-                top.moved(i as usize, w, Some((inst.cast_shadow, gone || inst.hidden || empty)));
+                top.moved(i as usize, w, Some(gpu::mesh_mask(inst.bits, inst.cast_shadow, gone || inst.hidden || empty)));
                 // (Rigid models' instances are theirs alone: no other update this commit placed them.)
                 self.inst_moving.push(i);
             }
@@ -3307,7 +3308,7 @@ impl LiveCore {
                             w_records.put(((r0 + i) * size) as u64, bytemuck::bytes_of(&rec));
                             gpu_instances[r0 + i] = rec;
                             let empty = tables.materials.get(mat as usize).is_some_and(scene::material_empty);
-                            top.place(r0 + i, mesh, wm, inst.cast_shadow, hidden || empty);
+                            top.place(r0 + i, mesh, wm, gpu::mesh_mask(inst.bits, inst.cast_shadow, hidden || empty));
                             let (lo, hi) = im.placed_bounds(wm);
                             let entry = scene::copy_row(scene::object_row(wm.transform_point3(glam::Vec3::ZERO), o.power, hi - lo, t.custom(i, o.custom), t.color(i)), emits && hidden);
                             w_objects.put(((o0 + i) * st * 16) as u64, bytemuck::cast_slice(&entry[..st]));
@@ -3330,7 +3331,7 @@ impl LiveCore {
                     if scene::rows_bits(&mine) & scene::INST_GLASS != 0 && scene::rows_cast(&mine, o.cast_shadow) && features & gpu::F_IGLASS == 0 {
                         more.set(more.get() | gpu::F_IGLASS);
                     }
-                    let inst = scene::Instance { mesh, world: m, object: object as u32, cast_shadow: scene::rows_cast(&mine, o.cast_shadow), name: o.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: 0, bits: scene::rows_bits(&mine), prev: 0, verts: 0 };
+                    let inst = scene::Instance { mesh, world: m, object: object as u32, cast_shadow: scene::rows_cast(&mine, o.cast_shadow), name: o.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: 0, bits: scene::mesh_bits(&mut mine, o.camera_only), prev: 0, verts: 0 };
                     let (lo, hi) = im.placed_bounds(m);
                     let entry = scene::object_row(m.transform_point3(glam::Vec3::ZERO), if unseen { 0.0 } else { o.power }, hi - lo, o.custom, [1.0; 3]);
                     (at, Placed::Mesh(inst, mine), entry)

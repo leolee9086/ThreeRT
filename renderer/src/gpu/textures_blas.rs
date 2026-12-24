@@ -62,10 +62,10 @@ impl<'a> Top<'a> {
 
     /// An instance of instanced mesh `k` at `slot`, placed by `world`. (Its bounds are the mesh's BLAS's, or its
     /// tree's: units.rs `Unit`.)
-    pub fn place(&mut self, slot: usize, k: u32, world: glam::Mat4, cast_shadow: bool, hidden: bool) {
+    pub fn place(&mut self, slot: usize, k: u32, world: glam::Mat4, mask: u8) {
         match self {
-            Top::Hw(a) => a.tlas[slot] = Some(wgpu::TlasInstance::new(&a.meshes[k as usize], tlas_rows(world), slot as u32, instance_mask(cast_shadow, hidden))),
-            Top::Sw(u) => u.set(slot, u.unit(k, world, hidden)),
+            Top::Hw(a) => a.tlas[slot] = Some(wgpu::TlasInstance::new(&a.meshes[k as usize], tlas_rows(world), slot as u32, mask)),
+            Top::Sw(u) => u.set(slot, u.unit(k, world, mask == 0)),
         }
     }
 
@@ -86,19 +86,19 @@ impl<'a> Top<'a> {
         }
     }
 
-    /// The instance at `slot`, if there is one, placed by `world` now; with `shown`, its mask too (hidden or not,
+    /// The instance at `slot`, if there is one, placed by `world` now; with `mask`, its mask too (hidden or not,
     /// casting shadows or not).
-    pub fn moved(&mut self, slot: usize, world: glam::Mat4, shown: Option<(bool, bool)>) {
+    pub fn moved(&mut self, slot: usize, world: glam::Mat4, mask: Option<u8>) {
         match self {
             Top::Hw(a) => {
                 if let Some(t) = a.tlas[slot].as_mut() {
                     t.transform = tlas_rows(world);
-                    if let Some((cast_shadow, hidden)) = shown {
-                        t.mask = instance_mask(cast_shadow, hidden);
+                    if let Some(mask) = mask {
+                        t.mask = mask;
                     }
                 }
             }
-            Top::Sw(u) => u.moved(slot, world, shown.map(|(_, hidden)| hidden)),
+            Top::Sw(u) => u.moved(slot, world, mask.map(|m| m == 0)),
         }
     }
 
@@ -117,6 +117,15 @@ impl<'a> Top<'a> {
 /// Triangles a batch of the scene's first BLAS build holds at most (`Gpu::upload`): the build's scratch buffer is the sum
 /// of its BLASes' (on an RTX GPU about as large as the BLASes themselves).
 pub(super) const BLAS_BATCH_TRIS: u64 = 4_000_000;
+
+/// 必须和着色器的 RAY_* 一致；0 表示隐藏，4 只接受首段相机查询。
+pub fn mesh_mask(bits: u32, cast_shadow: bool, hidden: bool) -> u8 {
+    if !hidden && bits & crate::scene::INST_CAMERA_ONLY != 0 {
+        4
+    } else {
+        instance_mask(cast_shadow, hidden)
+    }
+}
 
 pub fn instance_mask(cast_shadow: bool, hidden: bool) -> u8 {
     if hidden {
@@ -540,4 +549,24 @@ impl Gpu {
         }
     }
 
+}
+
+#[cfg(test)]
+mod camera_domain_tests {
+    use super::*;
+    use crate::scene::{mesh_bits, INST_CAMERA_ONLY, ROW_UNSAMPLED};
+
+    #[test]
+    fn camera_only_is_not_a_non_shadow_caster() {
+        let mut rows = [[0u32; 4]; 2];
+        assert_eq!(mesh_bits(&mut rows, false), 0);
+        assert_eq!(mesh_mask(0, true, false), 1);
+        assert_eq!(mesh_mask(0, false, false), 2);
+        let bits = mesh_bits(&mut rows, true);
+        assert_eq!(bits, INST_CAMERA_ONLY);
+        assert!(rows.iter().all(|r| r[3] & ROW_UNSAMPLED != 0));
+        assert_eq!(mesh_mask(bits, true, false), 4);
+        assert_eq!(mesh_mask(bits, false, false) & 3, 0);
+        assert_eq!(mesh_mask(bits, true, true), 0);
+    }
 }

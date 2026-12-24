@@ -203,6 +203,8 @@ pub struct Object {
     pub matrix: Option<Mat4>,
     pub visible: bool,
     pub cast_shadow: bool,
+    /// 仅网格：可见域与阴影开关独立，建场和增量放置遵循同一规则。
+    pub(crate) camera_only: bool,
     /// UE material "Power": scales everything the object emits (meshes, models, its light).
     pub power: f32,
     /// Per-instance data (UE PerInstanceCustomData): any four numbers scene code gives the object, read by material
@@ -629,6 +631,17 @@ impl World {
         self.materials.insert(id, m);
     }
 
+    /// 仅适用于独立三角网格。修改既有对象会重新发布该实例的行与加速结构。
+    pub fn set_camera_only(&mut self, id: u32, enabled: bool) -> Result<()> {
+        let object = self.objects.get_mut(&id).ok_or_else(|| anyhow!("缺少渲染对象 {id}"))?;
+        anyhow::ensure!(matches!(object.kind, Kind::Mesh { .. }), "相机独占域只适用于三角网格");
+        if object.camera_only != enabled {
+            object.camera_only = enabled;
+            self.changes.added.insert(id);
+        }
+        Ok(())
+    }
+
     /// Creates or replaces an object (its kind, parent, name; transform / visibility / power keep their values).
     pub fn set_object(&mut self, id: u32, name: String, parent: Option<u32>, mut kind: Kind, cast_shadow: bool, movable: bool) -> Result<()> {
         if let Kind::Model { uri, .. } = &kind {
@@ -701,8 +714,8 @@ impl World {
             }
         }
         let o = match self.take_object(id) {
-            Some(o) => Object { name, parent, kind, cast_shadow, movable: movable || o.movable, ..o },
-            None => Object { name, parent, kind, position: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE, matrix: None, visible: true, cast_shadow, power: 1.0, custom: [0.0; 4], movable, driven: false, sway: None, sway_rot: Quat::IDENTITY },
+            Some(o) => Object { name, parent, camera_only: mesh && o.camera_only, kind, cast_shadow, movable: movable || o.movable, ..o },
+            None => Object { name, parent, kind, position: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE, matrix: None, visible: true, cast_shadow, camera_only: false, power: 1.0, custom: [0.0; 4], movable, driven: false, sway: None, sway_rot: Quat::IDENTITY },
         };
         if let Kind::Model { uri, functions, .. } = &o.kind {
             *self.models.entry(crate::scene::model_key(uri, functions)).or_default() += 1;

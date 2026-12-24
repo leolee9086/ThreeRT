@@ -336,6 +336,10 @@ const INST_GLASS: u32 = 32u;
 const INST_DEFORMS: u32 = 64u;
 // The instance's mesh is a particle system's: two triangles and an object a particle, from the record's object on.
 const INST_PARTICLES: u32 = 128u;
+const INST_CAMERA_ONLY: u32 = 256u;
+// 与 GPU 实例掩码对齐。只有相机首段额外看见只裁画面的网格。
+const RAY_TRANSPORT: u32 = 3u;
+const RAY_CAMERA: u32 = 7u;
 const ROW_MATERIAL: u32 = 0xffffffu;
 const ROW_CUTOUT: u32 = 0x1000000u;
 const ROW_GLASS: u32 = 0x2000000u;
