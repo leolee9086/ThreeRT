@@ -301,6 +301,7 @@ impl Surface for NativeSurface {
             device: Arc::clone(&device.shared),
             images,
             fence,
+            acquisition: acquisition::Acquisition::default(),
             config: config.clone(),
             acquire_semaphores,
             next_acquire_index: 0,
@@ -323,6 +324,9 @@ impl Surface for NativeSurface {
     }
 }
 
+#[path = "acquisition.rs"]
+mod acquisition;
+
 pub(crate) struct NativeSwapchain {
     raw: vk::SwapchainKHR,
     functor: khr::swapchain::Device,
@@ -330,6 +334,7 @@ pub(crate) struct NativeSwapchain {
     images: Vec<vk::Image>,
     /// Fence used to wait on the acquired image.
     fence: Option<vk::Fence>,
+    pub(crate) acquisition: acquisition::Acquisition,
     config: crate::SurfaceConfiguration,
 
     /// Semaphores used between image acquisition and the first submission
@@ -407,6 +412,10 @@ impl Swapchain for NativeSwapchain {
         };
 
         if let Some(fence) = self.fence {
+            if self.acquisition.is_pending() {
+                // 取图完成由呈现引擎通知，还没有队列提交，device_wait_idle 不能替代此等待。
+                let _ = unsafe { device.shared.raw.wait_for_fences(&[fence], true, u64::MAX) };
+            }
             unsafe { device.shared.raw.destroy_fence(fence, None) }
         }
 
@@ -432,7 +441,7 @@ impl Swapchain for NativeSwapchain {
 
     unsafe fn acquire(
         &mut self,
-        timeout: Option<core::time::Duration>,
+        timeout: Option<Duration>,
         fence: &crate::vulkan::Fence,
     ) -> Result<crate::AcquiredSurfaceTexture<crate::api::Vulkan>, crate::SurfaceError> {
         let mut timeout_ns = match timeout {
@@ -459,74 +468,63 @@ impl Swapchain for NativeSwapchain {
             .try_lock()
             .expect("Failed to lock a SwapchainSemaphores.");
 
-        // Wait for all commands writing to the previously acquired image to
-        // complete.
-        //
-        // Almost all the steps in the usual acquire-draw-present flow are
-        // asynchronous: they get something started on the presentation engine
-        // or the GPU, but on the CPU, control returns immediately. Without some
-        // sort of intervention, the CPU could crank out frames much faster than
-        // the presentation engine can display them.
-        //
-        // This is the intervention: if any submissions drew on this image, and
-        // thus waited for `locked_swapchain_semaphores.acquire`, wait for all
-        // of them to finish, thus ensuring that it's okay to pass `acquire` to
-        // `vkAcquireNextImageKHR` again.
-        let completed = self.device.wait_for_fence(
-            fence,
-            acquire_semaphore_guard.previously_used_submission_index,
+        let (index, suboptimal) = self.acquisition.run::<crate::SurfaceError>(
             timeout_ns,
-        )?;
-        if !completed {
-            return Err(crate::SurfaceError::Timeout);
-        }
-
-        let acquire_fence = self.fence.unwrap_or_else(vk::Fence::null);
-
-        // will block if no image is available
-        let (index, suboptimal) = match unsafe {
-            profiling::scope!("vkAcquireNextImageKHR");
-            self.functor.acquire_next_image(
-                self.raw,
-                timeout_ns,
-                acquire_semaphore_guard.acquire,
-                acquire_fence,
-            )
-        } {
-            // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
-            // See the comment in `Queue::present`.
-            #[cfg(target_os = "android")]
-            Ok((index, _)) => (index, false),
-            #[cfg(not(target_os = "android"))]
-            Ok(pair) => pair,
-            Err(error) => {
-                return match error {
-                    vk::Result::TIMEOUT => Err(crate::SurfaceError::Timeout),
-                    vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR => {
-                        Err(crate::SurfaceError::Outdated)
-                    }
-                    vk::Result::ERROR_SURFACE_LOST_KHR => Err(crate::SurfaceError::Lost),
-                    // We don't use VK_EXT_full_screen_exclusive
-                    // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-                    other => Err(map_host_device_oom_and_lost_err(other).into()),
+            std::time::Instant::now,
+            |ns| {
+                // 仅为新一轮取图等待上次使用该信号量的提交；续等已取得的图时不再调用。
+                let completed = self.device.wait_for_fence(
+                    fence,
+                    acquire_semaphore_guard.previously_used_submission_index,
+                    ns,
+                )?;
+                if completed {
+                    Ok(())
+                } else {
+                    Err(crate::SurfaceError::Timeout)
+                }
+            },
+            |ns| {
+                profiling::scope!("vkAcquireNextImageKHR");
+                let result = unsafe {
+                    self.functor.acquire_next_image(
+                        self.raw,
+                        ns,
+                        acquire_semaphore_guard.acquire,
+                        self.fence.unwrap_or_else(vk::Fence::null),
+                    )
                 };
-            }
-        };
-
-        if let Some(fence) = self.fence {
-            unsafe {
-                // The `wait_all` argument must be `true` to avoid crash on some Android devices. See https://github.com/gfx-rs/wgpu/pull/8769
-                self.device
-                    .raw
-                    .wait_for_fences(&[fence], true, timeout_ns)
-                    .map_err(map_host_device_oom_and_lost_err)?;
-
-                self.device
-                    .raw
-                    .reset_fences(&[fence])
-                    .map_err(map_host_device_oom_and_lost_err)?;
-            }
-        }
+                match result {
+                    // Android treats VK_SUBOPTIMAL_KHR as success (see Queue::present).
+                    #[cfg(target_os = "android")]
+                    Ok((index, _)) => Ok((index, false)),
+                    #[cfg(not(target_os = "android"))]
+                    Ok(pair) => Ok(pair),
+                    Err(vk::Result::TIMEOUT) => Err(crate::SurfaceError::Timeout),
+                    // 预算耗尽时的零等待可以返回 NOT_READY，不是交换链过期。
+                    #[cfg(windows)]
+                    Err(vk::Result::NOT_READY) => Err(crate::SurfaceError::Timeout),
+                    #[cfg(not(windows))]
+                    Err(vk::Result::NOT_READY) => Err(crate::SurfaceError::Outdated),
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Err(crate::SurfaceError::Outdated),
+                    Err(vk::Result::ERROR_SURFACE_LOST_KHR) => Err(crate::SurfaceError::Lost),
+                    Err(other) => Err(map_host_device_oom_and_lost_err(other).into()),
+                }
+            },
+            |ns| {
+                if let Some(fence) = self.fence {
+                    // 就绪前不能 reset，也不能转到下一个 acquire 信号量。
+                    match unsafe { self.device.raw.wait_for_fences(&[fence], true, ns) } {
+                        Ok(()) => {}
+                        Err(vk::Result::TIMEOUT) => return Err(crate::SurfaceError::Timeout),
+                        Err(error) => return Err(map_host_device_oom_and_lost_err(error).into()),
+                    }
+                    unsafe { self.device.raw.reset_fences(&[fence]) }
+                        .map_err(map_host_device_oom_and_lost_err)?;
+                }
+                Ok(())
+            },
+        )?;
 
         drop(acquire_semaphore_guard);
         // We only advance the surface semaphores if we successfully acquired an image, otherwise

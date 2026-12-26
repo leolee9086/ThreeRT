@@ -8,6 +8,12 @@ The Vulkan device also exposes `local_memory_headroom()` for native film schedul
 existing `VK_EXT_memory_budget` snapshot on the largest local heap. Unsupported or driver-disabled
 extensions return `None`; no thresholds, allocation policy, feature flags or native handles change.
 
+## Windows native Vulkan acquisition (ThreeRT #488 backport)
+
+After configuring the surface, `Surface::set_acquire_budget` limits the timeout arguments for semaphore reuse, image acquisition and image readiness to one shared budget per call. Reapply after reconfiguration. With no budget set, wait arguments remain unchanged. A readiness timeout preserves the image and semaphore slot until the next call; teardown must drain an outstanding presentation-engine fence before freeing those objects. No wall-clock guarantee is made for drivers or teardown.
+
+Adapted from [ThreeRT #488](https://github.com/meshy-dev/ThreeRT/pull/488) for 30.0.1. The tests in `src/vulkan/swapchain/acquisition.rs` run without a window or GPU (`rustc --edition=2021 --test` on that file, then run the resulting test executable).
+
 ## Why
 
 2x frame generation (`LiveCore` `frame_gen`) produces two display frames per rendered frame: the interpolated midpoint
