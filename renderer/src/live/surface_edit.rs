@@ -169,11 +169,15 @@ impl LiveCore {
             let mut top = gpu::TopBuild::default();
             let result = self.remake_classes(world, &mut top);
             self.sc.tables.reclassed.clear();
+            // 直接编辑不经过 commit 的收尾。分类请求属于本次构建，失败也不能
+            // 泄漏给下次提交；成功后在下方重算内核时即可启用首个遮罩或混合玻璃。
+            let required = self.more_features.take();
             if result.is_err() || !self.build_top(top) {
                 self.sc.tables.materials[i] = old;
                 self.release_coating(&allocated);
                 anyhow::bail!("material instance reclassification failed");
             }
+            self.sc.instance_features |= required;
         }
         if old.uv2 != m.uv2
             || old.uv != m.uv

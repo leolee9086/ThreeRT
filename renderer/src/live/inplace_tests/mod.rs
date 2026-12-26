@@ -325,6 +325,39 @@ fn emitters_world(apart: bool) -> World {
 const BESIDE_EMITTERS: [[usize; 4]; 2] = [[34, 19, 50, 35], [49, 33, 61, 44]];
 
 
+/// 直接编辑涂层后可能立刻出图，期间没有世界提交代为刷新特性位。
+#[test]
+#[ignore = "需要离屏硬件光追"]
+fn first_coating_cutout_applies_without_world_commit() {
+    let w = world();
+    let gpu = gpu::Gpu::new().unwrap();
+    let presets = crate::default_presets_dir();
+    let mut core = LiveCore::new(gpu, &w, Path::new("."), &presets, 96, 54).unwrap();
+    let mut state = core.surface_state(&SurfaceId::World(1)).unwrap();
+    assert_eq!(core.sc.up.kernel.features & gpu::F_MASKED, 0);
+
+    // 故意使用贴图而非整面透明，避免空材质剔除直接移走实例。
+    let mut mask = state.source.clone();
+    mask.cutoff = 0.9;
+    mask.maps[0] = Some(std::sync::Arc::new(image::RgbaImage::from_pixel(
+        8, 8, image::Rgba([255, 255, 255, 192]),
+    )));
+    core.set_coating(&w, &mut state, &mask).unwrap();
+    assert_ne!(core.sc.up.kernel.features & gpu::F_MASKED, 0);
+    assert_eq!(core.more_features.get(), 0, "不应把本次特性遗留给下一次提交");
+    let sample = |core: &mut LiveCore| {
+        core.render(1, |_, _| {});
+        let rgb = core.read_hdr().unwrap();
+        rgb[3 * (27 * 96 + 48)]
+    };
+    let hidden = sample(&mut core);
+    mask.cutoff = 0.5;
+    core.set_coating(&w, &mut state, &mask).unwrap();
+    let visible = sample(&mut core);
+    println!("直接编辑首个遮罩：背景 {hidden:.4}，墙面 {visible:.4}");
+    assert!(visible > hidden + 0.05);
+}
+
 mod assets_media;
 mod emitters_instances;
 mod meshes_materials;
