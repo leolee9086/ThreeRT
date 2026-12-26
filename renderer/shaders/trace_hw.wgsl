@@ -46,16 +46,12 @@
     // Whether a cutout stops this ray as any triangle does: A_CUTOUT_PATHS (pathtrace.wgsl `cutouts_opaque`).
     @if(!cutout_lite) let solid = cutouts_opaque();
     @if(cutout_lite) let solid = cutouts_opaque() || any;
-    // A ray by the cutouts' maps (TRACE_ANY_OPAQUE: A_CUTOUT_EMITTERS, `emitter_tr`): one query, which hands it each
-    // triangle of a cutout that has maps to ask the map of (`trace_opaque`); whatever else it meets stops it. No
-    // texture is read and no second query starts where a map says a hole. (The candidate loop this is lost hits
-    // on Metal when every ray's cutouts went through it and their hits were confirmed by `alpha_pass`, see below;
-    // for these rays, on the sections with maps alone, two offline renders of Bistro agree in all but 2 of 921,600
-    // pixels and with the same rays stepped in order in all but 0.2 %, their mean within 1e-5.)
-    @if(!cutout_lite) let by_maps = mode == TRACE_ANY_OPAQUE && !solid && has(F_MASKED);
-    @if(cutout_lite) let by_maps = false;
+    // 快表回答实心或透空时只发一次查询。未建表或编辑使表失效时，硬件也可能
+    // 直接提交不透明几何，不能只在候选循环里处理。统一在提交命中后判别。
+    @if(!cutout_lite) var by_maps = mode == TRACE_ANY_OPAQUE && !solid && has(F_MASKED);
+    @if(cutout_lite) var by_maps = false;
     if (by_maps) { map_hole = false; }
-    let single = plain || by_maps;
+    var single = plain || by_maps;
     // Alpha-cutout triangles: every query forces opacity, and a cutout hit that fails its alpha test is stepped
     // through. The ray query's own candidate loop (non-opaque traversal) lost hits on Metal: ~0.1 % of rays near
     // cutout foliage missed even the opaque ground behind it or found it unlit (black pixels on the ground; the
@@ -90,11 +86,17 @@
     var t0 = 0.0;
     var hole = false;
     for (var k = 0u; k < steps + u32(any); k++) {
-        // 遮罩图走原始区间，第一次就返回；仅有序模式逐步缩短区间。
+        // 遮罩表首查覆盖原始区间。有序求值才逐步缩短区间。
         let h = trace_opaque(select(o + d * t0, o, single), d, select(max(tmin - t0, 0.0), tmin, single), tmax_in - t0, mask, first, by_maps, clipped);
         if (single) {
-            if (by_maps && h.tri == 0xffffffffu && map_hole) { shadow_hole = true; }
-            return h;
+            if (!by_maps || h.tri == 0xffffffffu || is_proc(h) || !cutout_hit(h) || map_known) {
+                if (by_maps && h.tri == 0xffffffffu && map_hole) { shadow_hole = true; }
+                return h;
+            }
+            // 无表的任意命中未必最近。它能挡光就立即返回；若穿过，下面的 first
+            // 分支会从原点改走有序遍历，避免跳过更近的遮挡物。仍共用同一处查询。
+            by_maps = false;
+            single = false;
         }
         if (h.tri == 0xffffffffu) {
             // (A shadow ray comes here in order only past a cutout that let it through, `shadow_hole`, or past glass.)
@@ -120,13 +122,13 @@
     return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
 }
 
-// The closest (or with `any`, the first found) hit, every triangle opaque; or, `by_maps`, the triangles of the
-// cutouts that have maps (their geometries are not flagged opaque: gpu.rs) each asked of its map where the ray meets
-// it and passed where the map says a hole (`map_hole`): a section without maps is flagged opaque and stops the ray,
-// as every cutout stopped such a ray before there were maps.
+// 快表命中时保留本次候选是否确认为实心。无表几何可能直接提交而不进入候选循环。
+// 此模式设置 TERMINATE_ON_FIRST_HIT，因此确认的实心候选就是提交结果。
+@if(hwrt) var<private> map_known: bool;
 @if(hwrt) var<private> map_hole: bool;
 @if(hwrt) fn trace_opaque(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32, mask: u32, any: bool, by_maps: bool, clipped: bool) -> Hit {
     hit_row = NO_ROW;
+    if (by_maps) { map_known = false; }
     @if(strict) if (ray_bad(o, d, tmax_in)) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u); }
     var rq: ray_query;
     let opacity = select(RAY_FLAG_FORCE_OPAQUE, RAY_FLAG_NONE, by_maps);
@@ -151,10 +153,14 @@
                 // 框内最近命中的 alpha 测试仍由外层 trace_interval 按原顺序完成。
                 if (clipped) {
                     if (camera_keeps(c.instance_custom_data, o + d * c.t)) { rayQueryConfirmIntersection(&rq); }
-                } else if (cutout_mapped(instance_at(c.instance_custom_data).info.w, c.geometry_index, c.primitive_index, c.barycentrics.x, c.barycentrics.y) != 0) {
-                    rayQueryConfirmIntersection(&rq);
                 } else {
-                    map_hole = true;
+                    let mapped = cutout_mapped(instance_at(c.instance_custom_data).info.w, c.geometry_index, c.primitive_index, c.barycentrics.x, c.barycentrics.y);
+                    if (mapped == 0) {
+                        map_hole = true;
+                    } else {
+                        map_known = mapped > 0;
+                        rayQueryConfirmIntersection(&rq);
+                    }
                 }
                 continue;
             }

@@ -41,10 +41,12 @@ const UNIT_SHIFTED: u32 = 2u;
     return select(0u, TRI_MASKED, (x & ROW_CUTOUT) != 0u) | select(0u, TRI_NO_SHADOW, (x & ROW_GLASS) != 0u);
 }
 
-// Whether a cutout's triangle stops the ray where it is hit: by its map for a ray that reads no texture
-// (TRACE_ANY_OPAQUE; a section without one stops it), else by its alpha.
+// 快表只回答已知的实心和透空。动态编辑或材质函数留下的未知值必须读取当前材质。
 @if(units) fn unit_cutout_stops(ti: u32, rec: u32, rows: u32, part: u32, u: f32, v: f32, t: f32, mode: u32) -> bool {
-    if (mode == TRACE_ANY_OPAQUE) { return cutout_mapped(rows, part, leaf_id(ti, 1u), u, v) != 0; }
+    if (mode == TRACE_ANY_OPAQUE) {
+        let mapped = cutout_mapped(rows, part, leaf_id(ti, 1u), u, v);
+        if (mapped >= 0) { return mapped == 1; }
+    }
     return alpha_pass(ti, rec, part, u, v, t);
 }
 

@@ -455,11 +455,8 @@ fn media_shadows() -> bool { return (!approx(A_MEDIA_SHADOWS) || media_voxels) &
 // emitters (their MIS partner; a pass-through here counted light that no path can reach, and more of it the larger
 // the emitter's sampling share). UE's path tracer, too, reaches emissive surfaces only through rays that every mesh
 // blocks.
-// Shadow ray to an emitter sample (any surface blocks). A_CUTOUT_EMITTERS: at a camera hit it asks an alpha-cutout's
-// triangles of their maps (cutout.rs: a lattice of cells a triangle, each solid or a hole, made once from the
-// texture's alpha), in the one query it is: no read of a triangle's corners, its material or its texture, and no
-// second query past a hole (trace_hw.wgsl). A cutout without maps is opaque to it, as every cutout is to the rays of
-// deeper vertices (`cutouts_opaque`). Offline rendering always tests the alpha.
+// 相机首段发光面采样优先查遮罩快表；行失效时求当前 alpha，不把缺失的快表当实心。
+// 间接光的简化仍由 cutouts_opaque 控制，离线光路仍直接测材质。
 // Until 2026-12-02 every cutout was opaque to these rays at camera hits too, the leaves of a tree blocking as whole
 // cards: a bias accepted on 2026-11-09 for the Bistro crowd's 60 fps (the alpha tests of these rays were ~0.9 ms of
 // its frame), measured then at ~1.7 % of the light under foliage at one pose. Beside the potted bushes and the hedge

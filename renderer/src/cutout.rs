@@ -16,9 +16,7 @@
 //!   have one map (a tree's leaves are a few sprites, placed thousands of times: of Bistro's 285,355 cutout triangles
 //!   3,195 have texture coordinates of their own).
 //!
-//! An instance's row of the section has where the run begins (`scene::Row`'s last word, `row_run`); a row without one
-//! (a material with a function that may change its opacity, a section an edit made) is a cutout the kernel takes as
-//! it did before there were maps.
+//! 遮罩行不存在、材质函数改变透明度或编辑使其失效时，直接查询当前材质。
 
 use crate::scene::{GpuMaterial, Scene, ROW_CUTOUT, ROW_MATERIAL};
 use glam::Vec2;
@@ -214,7 +212,12 @@ pub fn map(uv: [Vec2; 3], alpha: &Alpha, level: u32) -> (Kept, Vec<u32>) {
 /// What of a material a map is made from: its base texture, how the texture coordinates are placed in it, its
 /// opacity and its cutoff. `None`: no map can be made (a material function may change the opacity).
 pub fn map_key(m: &GpuMaterial) -> Option<[u32; 7]> {
-    (m.tex1[3] <= 0 && m.uv2[3] >= 0.0).then(|| [m.tex0[0] as u32, m.uv[0].to_bits(), m.uv[1].to_bits(), m.uv2[0].to_bits(), m.uv2[1].to_bits(), m.base_color[3].to_bits(), m.uv2[3].to_bits()])
+    // 快表仅实现了缩放、偏移。带底图且旋转不为零时不能继续借用原图，
+    // 交给内核的 mapped_uv；无底图的常量透明度与角度无关。
+    if m.tex1[3] > 0 || m.uv2[3] < 0.0 || (m.tex0[0] >= 0 && m.uv2[2] != 0.0) {
+        return None;
+    }
+    Some([m.tex0[0] as u32, m.uv[0].to_bits(), m.uv[1].to_bits(), m.uv2[0].to_bits(), m.uv2[1].to_bits(), m.base_color[3].to_bits(), m.uv2[3].to_bits()])
 }
 
 /// The scene's cutout maps: the stream, and what each run was made from (`map_key`: a material edited since is no
@@ -306,6 +309,17 @@ pub fn maps(sc: &mut Scene) -> Maps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rotated_base_map_cannot_use_the_unrotated_coverage() {
+        let mut m = GpuMaterial::default();
+        m.uv2[3] = 0.5;
+        assert!(map_key(&m).is_some());
+        m.uv2[2] = std::f32::consts::FRAC_PI_2;
+        assert!(map_key(&m).is_none());
+        m.tex0[0] = -1;
+        assert!(map_key(&m).is_some());
+    }
 
     #[test]
     fn every_cell_of_a_lattice_is_reached_once() {

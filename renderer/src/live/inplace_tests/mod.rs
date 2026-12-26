@@ -358,6 +358,64 @@ fn first_coating_cutout_applies_without_world_commit() {
     assert!(visible > hidden + 0.05);
 }
 
+/// 灯与墙之间一块黑卡，不挡相机。直接换底色透明度时遮罩缓存不再有效，
+/// 让启用快表的光路与同一场景逐次求材质的光路比较，不能靠让灯消失过关。
+#[test]
+#[ignore = "需要离屏光追"]
+fn edited_cutout_lights_the_receiver_without_a_map() {
+    let mut w = wall_world(2.6, serde_json::json!({
+        "name": "panel", "color": [0, 0, 0], "opacity": 1, "metalness": 0, "roughness": 1,
+        "emissive": [1, 1, 1], "emissiveIntensity": 80, "doubleSided": true
+    }));
+    for (id, name, mat, x, z, half) in [(11, "card", 2, 0.4, 0.5, 0.23), (12, "panel", 3, 0.8, 1.0, 0.16)] {
+        let mesh = Kind::Mesh { geometry: 1, material: mat, own_blas: false, materials: vec![] };
+        w.set_object(id, name.into(), None, mesh, true, false).unwrap();
+        w.set_transform(id, Vec3::new(x, 0., z), glam::Quat::from_rotation_y(std::f32::consts::PI), Vec3::splat(half)).unwrap();
+    }
+    let gpu = gpu::Gpu::new().unwrap();
+    let mut core = LiveCore::new(gpu, &w, Path::new("."), &crate::default_presets_dir(), 96, 54).unwrap();
+    // 固定步长让 choose_kernel 当帧切到指定的近似位；原生底片不混入邻域重建。
+    core.fixed_dt = Some(1. / 60.);
+    core.set_scale(1.);
+    core.path_film = true;
+    core.bounces = 1;
+    let mut state = core.surface_state(&SurfaceId::World(2)).unwrap();
+    let mut card = state.source.clone();
+    card.cutoff = 0.5;
+    card.maps[0] = Some(std::sync::Arc::new(image::RgbaImage::from_pixel(
+        8, 8, image::Rgba([255, 255, 255, 192]),
+    )));
+    let sample = |core: &mut LiveCore, approx: u32| {
+        core.sc.up.kernel.approx = approx;
+        forget(core);
+        core.reset_history();
+        let mut red = 0.;
+        for _ in 0..8 {
+            core.render(1, |_, _| {});
+            let hdr = core.read_hdr().unwrap();
+            for y in 25..29 {
+                for x in 46..50 {
+                    red += hdr[3 * (y * 96 + x)];
+                }
+            }
+        }
+        red / (8. * 16.)
+    };
+    let live = gpu::A_CUTOUT_PATHS | gpu::A_CUTOUT_EMITTERS;
+    core.set_coating(&w, &mut state, &card).unwrap();
+    let blocked = sample(&mut core, live);
+    card.base[3] = 0.4;
+    core.set_coating(&w, &mut state, &card).unwrap();
+    let open = sample(&mut core, live);
+    let exact = sample(&mut core, live & !gpu::A_CUTOUT_EMITTERS);
+    card.base[3] = 1.;
+    core.set_coating(&w, &mut state, &card).unwrap();
+    let restored = sample(&mut core, live);
+    println!("受光墙红通道：遮挡 {blocked:.4}，编辑后 {open:.4}，逐次求值 {exact:.4}，恢复 {restored:.4}");
+    assert!(exact > 0.1 && blocked < 0.1 * exact && restored < 0.1 * exact);
+    assert!((open - exact).abs() < 0.15 * exact, "无快表不等于遮光");
+}
+
 mod assets_media;
 mod emitters_instances;
 mod meshes_materials;
