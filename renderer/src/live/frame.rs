@@ -546,6 +546,7 @@ impl LiveCore {
         // (The trace's parts a profile timed this frame: a bit a stage of KERNEL_STAGES.)
         let mut staged = 0u32;
         let mut ran_lreuse = false;
+        let mut ran_emitter_guide = false;
         let mut ran_ireuse = false;
         let prev_cu = self.prev_cam.uniform(self.aspect);
         for k in 0..spp.max(1) {
@@ -579,16 +580,20 @@ impl LiveCore {
             // `local_lights`). The kernel's paths leave their surfaces for it when told so.
             let (local, casting) = (p.counts[0] - p.counts2[0], p.counts[0] - p.counts2[3]);
             let apart = self.direct_pass && (p.counts[1] > 0 || local.min(casting) as usize > gpu::RIS_EXACT);
-            let multi_lreuse = g.is_native_tier()
+            let resample_direct = g.is_native_tier()
                 && apart
                 && self.rays
                 && k == 0
                 && self.light_reuse
-                // 静止时历史已在传感器累积，重复抽中同一发光纹素会留下成片相关噪声。
-                // 让 direct 每帧从灯树独立采样；漫游和纯解析光场景保留原有复用。
-                && !(fixed_sensor && p.counts[1] > 0)
-                && (kernel.approx & gpu::A_PATH_REG != 0)
-                && self.lreuse_cap >= iw * ih;
+                && (kernel.approx & gpu::A_PATH_REG != 0);
+            // 固定视角只复用本像素各概率层的可见性统计，不复用上次选中的灯面点。
+            // 没有历史槽时仍可分层。直接光复用与可见性引导互斥，复用同一段显存。
+            let fixed_emitters = fixed_sensor && p.counts[1] > 0;
+            let multi_lreuse = resample_direct && !fixed_emitters && self.lreuse_cap >= iw * ih;
+            let stratify = resample_direct && fixed_emitters && self.adaptive_direct && !self.sc.fixed_emitter_budget;
+            let guide = stratify && self.lreuse_cap >= iw * ih;
+            let previous_guide = guide && self.emitter_guide_ready && !self.reset && !cut;
+            p.execution[3] = stratify as u32 | ((guide as u32) << 1) | ((previous_guide as u32) << 2);
             let multi_ireuse = g.is_native_tier()
                 && self.rays
                 && self.cache.is_some()
@@ -861,6 +866,7 @@ impl LiveCore {
                         }
                         pass.set_pipeline(&direct);
                         pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
+                        ran_emitter_guide |= guide;
                     }
                     if let (Some((it, isp)), true) = (&indirect_passes, multi_ireuse) {
                         if split {
@@ -1279,6 +1285,7 @@ impl LiveCore {
         self.targets.reservoir_jitter = [jitter.0, jitter.1];
         self.prev_decoupled = decoupled;
         self.lreuse_fresh = !ran_lreuse;
+        self.emitter_guide_ready = ran_emitter_guide;
         self.emitter_motion = false;
         self.ireuse_fresh = !ran_ireuse;
         let cu = cam.uniform(self.aspect);

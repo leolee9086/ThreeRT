@@ -160,7 +160,7 @@ struct Params {
     aperture: array<vec4<f32>, 3>,
     film_window: vec4<u32>, // pixel origin and full film dimensions, zero outside tiled capture
     camera_clip: vec4<f32>, // x：前向近面；y：独立框（0 无、1 全场、2 逐对象）；段首在 word_first[1].w
-    execution: vec4<u32>, // x: features, y: approximations, z: fixed sensor reconstruction, w: reserved
+    execution: vec4<u32>, // x: features, y: approximations, z: fixed sensor, w: 分层/写可见性/历史有效（位 0/1/2）
     interior_contact: vec4<u32>, // 启用模式、位图相对词偏移、实例数、预检建议
 };
 
@@ -619,7 +619,10 @@ fn emitter_pick_range(lo: u32, hi: u32, r: f32) -> vec4<f32> {
 struct EPick { e: vec4<f32>, p: f32, w: f32 };
 
 fn emitter_draw(x: vec3<f32>, n: vec3<f32>, rd: u32) -> EPick {
-    let r3 = rng3(rd);
+    return emitter_draw_u(x, n, rng3(rd));
+}
+
+fn emitter_draw_u(x: vec3<f32>, n: vec3<f32>, r3: vec3<f32>) -> EPick {
     let tot = emitter_totals();
     if (!(tot.x > 0.0)) { return EPick(vec4<f32>(0.0), 0.0, 0.0); }
     if (!lt_on()) {

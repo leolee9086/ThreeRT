@@ -416,6 +416,74 @@ fn edited_cutout_lights_the_receiver_without_a_map() {
     assert!((open - exact).abs() < 0.15 * exact, "无快表不等于遮光");
 }
 
+/// 等功率的两块灯板照亮漫反射墙。灯在相机两侧，所有像素只看得见墙。
+/// 两候选分层应覆盖两块板；若重复选了同一侧，墙的两端会有很大的逐帧方差。
+#[test]
+#[ignore = "需要离屏硬件光追，读取重建前的单帧样本"]
+fn fixed_sensor_stratifies_emitters_without_losing_energy() -> anyhow::Result<()> {
+    let mut w = wall_world(1.0, serde_json::json!({
+        "name":"panel", "color":[0,0,0], "opacity":1, "metalness":0, "roughness":1,
+        "emissive":[1,1,1], "emissiveIntensity":20, "doubleSided":true
+    }));
+    for (id, x) in [(11, -0.8), (12, 0.8)] {
+        let mesh = Kind::Mesh { geometry: 1, material: 3, own_blas: false, materials: vec![] };
+        w.set_object(id, format!("panel{id}"), None, mesh, true, false)?;
+        w.set_transform(id, Vec3::new(x, 0.0, 0.9), glam::Quat::IDENTITY, Vec3::splat(0.09))?;
+    }
+    const N: usize = 64 * 64;
+    const FRAMES: usize = 32;
+    let mut c = LiveCore::new(gpu::Gpu::new()?, &w, Path::new("."), &crate::default_presets_dir(), 64, 64)?;
+    c.set_scale(1.0);
+    c.bounces = 1;
+    let measure = |c: &mut LiveCore, adaptive, reuse: bool| {
+        c.adaptive_direct = adaptive;
+        c.reset_history();
+        // 每像素单独累计，不能把墙面本身的明暗变化计入噪声。
+        let mut moments = vec![(0.0, 0.0); N];
+        for _ in 0..FRAMES {
+            if !reuse { c.emitter_guide_ready = false; }
+            c.render_sensor(SensorHistory::Progressive, |_, _| {});
+            let samples = read_back::<[f32; 20]>(c, &c.targets.accum, 0, N as u64 * gpu::SAMPLE_BYTES);
+            for ((sum, sum2), p) in moments.iter_mut().zip(samples) {
+                let y = f64::from(p[0]); // 白光、灰墙，读取去噪前漫反射的一路即可。
+                *sum += y;
+                *sum2 += y * y;
+            }
+        }
+        let n = FRAMES as f64;
+        let mean = moments.iter().map(|(s, _)| s).sum::<f64>() / (N as f64 * n);
+        let variance = moments.iter().map(|(s, q)| q - s * s / n).sum::<f64>() / (N as f64 * (n - 1.0));
+        (mean, variance)
+    };
+    let (full, vf) = measure(&mut c, false, false);
+    let (stratified, vs) = measure(&mut c, true, true);
+    eprintln!("双灯墙面：均值 {full:.7} → {stratified:.7}，逐像素时间方差 {vf:.9} → {vs:.9}");
+    assert!(full > 0.0 && (stratified / full - 1.0).abs() < 0.01);
+    assert!(vs > 0.0 && vs < vf, "分层应减少等功率双灯重复选取的波动");
+
+    // 挡住左灯而不挡相机。两组每帧都作相同分层，只切换上一帧统计是否可读。
+    let screen = Kind::Mesh { geometry: 1, material: 2, own_blas: false, materials: vec![] };
+    w.set_object(13, "screen".into(), None, screen, true, false)?;
+    w.set_transform(13, Vec3::new(-0.72, 0.0, 0.81), glam::Quat::IDENTITY, Vec3::splat(0.2))?;
+    let mut blocked = LiveCore::new(gpu::Gpu::new()?, &w, Path::new("."), &crate::default_presets_dir(), 64, 64)?;
+    blocked.set_scale(1.0);
+    blocked.bounces = 1;
+    let (cold, vc) = measure(&mut blocked, true, false);
+    let (guided, vg) = measure(&mut blocked, true, true);
+    eprintln!("单侧遮挡：均值 {cold:.7} → {guided:.7}，逐像素时间方差 {vc:.9} → {vg:.9}");
+    assert!((cold / full - 0.5).abs() < 0.02, "黑卡应只遮住一盏灯");
+    assert!((guided / cold - 1.0).abs() < 0.02, "复用可见性改变了亮度");
+    assert!(vg > 0.0 && vg < vc, "历史应减少被挡样本占用的阴影射线");
+    assert!(blocked.emitter_guide_ready);
+    blocked.render_sensor(SensorHistory::Responsive, |_, _| {});
+    assert!(!blocked.emitter_guide_ready);
+    blocked.render_sensor(SensorHistory::Progressive, |_, _| {});
+    assert!(blocked.emitter_guide_ready);
+    blocked.reset_history();
+    assert!(!blocked.emitter_guide_ready);
+    Ok(())
+}
+
 mod assets_media;
 mod emitters_instances;
 mod meshes_materials;

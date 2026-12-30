@@ -47,7 +47,12 @@ pub const RIS_LIVE: u32 = 8;
 
 /// THREERT_LT_RIS overrides the live count (A/B).
 pub fn live_candidates() -> u32 {
-    std::env::var("THREERT_LT_RIS").ok().and_then(|v| v.parse().ok()).unwrap_or(RIS_LIVE).max(1)
+    live_candidates_override().unwrap_or(RIS_LIVE)
+}
+
+// 显式指定默认值也表示要固定预算，不能只比较候选数。
+pub(crate) fn live_candidates_override() -> Option<u32> {
+    std::env::var("THREERT_LT_RIS").ok()?.parse::<u32>().ok().map(|m| m.max(1))
 }
 
 /// A scene's tree as the kernel reads it: its nodes (none without a tree).

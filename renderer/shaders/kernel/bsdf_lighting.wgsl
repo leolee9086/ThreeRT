@@ -1066,7 +1066,7 @@ fn local_lights(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, x: vec3<f32>,
 
 // An emitter sample: radiance, direction, distance, its source pdf (solid angle; MIS weights) and its contribution
 // weight `w` (1 / pdf, or the RIS weight).
-struct ES { le: vec3<f32>, l: vec3<f32>, dist: f32, pdf_w: f32, w: f32 };
+struct ES { le: vec3<f32>, l: vec3<f32>, dist: f32, pdf_w: f32, w: f32, stratum: u32 };
 
 // Emitted radiance of an emitter at (b1, b2) toward -l (emissive map, animation, material function, node power).
 fn emitter_radiance(em: EmitterTri, b1: f32, b2: f32, l: vec3<f32>, dist: f32) -> vec3<f32> {
@@ -1115,6 +1115,7 @@ struct EmitCand {
     ph: f32,
     w_area: f32,
     pdf_a: f32,
+    stratum: u32,
 };
 
 fn emit_target_ph_em(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, base_lum: f32, rough: f32, metal: f32, spec: f32, two_side: bool, em: EmitterTri, cr: vec3<f32>, a2: f32, bb: vec2<f32>) -> f32 {
@@ -1148,8 +1149,26 @@ fn emit_target_ph(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, base_
     return emit_target_ph_em(p, n, ng, v, base_lum, rough, metal, spec, two_side, em, cr, a2, bb);
 }
 
-fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, v: vec3<f32>, fast_target: bool, rd: u32) -> EmitCand {
+// 只根据抽样前的材质确定预算。光滑表面的高光瓣更窄，需要更多候选。
+fn surface_emitter_budget(roughness: f32, base: u32) -> u32 {
+    if (roughness >= 0.45) { return 2u; }
+    if (roughness >= 0.18) { return 3u; }
+    return max(base >> 1u, 4u);
+}
+
+// 每层记录 (可见次数, 观测次数)。一次可见的先验让未访问区间保持原分数；
+// 观测上限后滚动更新，不会让曾经全暗的区间丧失正概率。两项都是精确小整数。
+fn observe_emitter(history: f32, visible: bool) -> f32 {
+    let h = u32(history);
+    var seen = h >> 8u;
+    var total = h & 255u;
+    if (total == 255u) { seen >>= 1u; total >>= 1u; }
+    return f32(((seen + u32(visible)) << 8u) | (total + 1u));
+}
+
+fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, v: vec3<f32>, fast_target: bool, stratify: bool, history: vec4<f32>, rd: u32) -> EmitCand {
     var wsum = 0.0;
+    var stratum = 0u;
     var pick_b = vec2<f32>(0.0);
     var pick_ph = 0.0;
     var pick_i = 0u;
@@ -1157,7 +1176,15 @@ fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, 
     let sf_blum = max(luminance(sf.base), 0.02);
     for (var k = 0u; k < m; k++) {
         let dk = rng_sub(rd, k);
-        let pk = emitter_draw(x, n, dk);
+        var r = rng3(dk);
+        if (stratify) {
+            // 只等分选灯的一个维度；动静选择、叶内选择、灯面坐标和中奖随机数保持独立。
+            // 各层等权混合仍是原分布，因此面积密度和 MIS 不变，零贡献层也计入 m。
+            let u = select(r.x, r.y, lt_on());
+            let q = min((f32(k) + u) / f32(m), 0.99999994);
+            if (lt_on()) { r.y = q; } else { r.x = q; }
+        }
+        let pk = emitter_draw_u(x, n, r);
         let e = pk.e;
         let bb = rng3(rng_sub(dk, 1u));
         var b1 = bb.x;
@@ -1194,6 +1221,12 @@ fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, 
             }
             ph = score * g;
         }
+        if (stratify) {
+            // 对二值阴影，最小化单次可见性追踪的条件二阶矩要求分数乘 sqrt(E[V²])。
+            // 只改变候选间的中奖概率，中奖后用同一个 ph 回除；灯面密度、MIS 均不变。
+            let h = u32(history[k]);
+            ph *= sqrt(f32(1u + (h >> 8u)) / f32(1u + (h & 255u)));
+        }
         let pdf_a = pk.p / (0.5 * a2);
         let w = ph / pdf_a;
         if (!(w > 0.0)) { continue; }
@@ -1203,14 +1236,15 @@ fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, 
             pick_ph = ph;
             pick_i = ei;
             pick_pdf = pdf_a;
+            stratum = k;
         }
     }
     let w_area = select(0.0, (wsum / f32(m)) / pick_ph, pick_ph > 0.0);
-    return EmitCand(pick_i, pick_b, pick_ph, w_area, pick_pdf);
+    return EmitCand(pick_i, pick_b, pick_ph, w_area, pick_pdf, stratum);
 }
 
 fn eval_emitter_cand(x: vec3<f32>, n: vec3<f32>, idx: u32, b: vec2<f32>, w_area: f32, pdf_a_in: f32) -> ES {
-    var r = ES(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, 0.0, 0.0);
+    var r = ES();
     if (!(w_area > 0.0) || idx >= P.counts.y) { return r; }
     let em = emitter_tri_at(idx);
     let cr = cross(em.e1, em.e2);
@@ -1257,7 +1291,7 @@ fn shade_emitter_sample(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, es: E
 
 // 两个直接光入口只在候选预算上不同。先决定预算，避免为同一 RIS 遍历生成三份调用树。
 // 灯树即使给出零预算也沿用原来的 RIS 语义，不以预算值判定是否改走 CDF。
-fn direct_emitter(o: vec3<f32>, ne: vec3<f32>, s: Surface, lb: Lobes, v: vec3<f32>, full_budget: bool) -> ES {
+fn direct_emitter(o: vec3<f32>, ne: vec3<f32>, s: Surface, lb: Lobes, v: vec3<f32>, full_budget: bool, history: vec4<f32>) -> ES {
     var count = 2u;
     if (lt_on()) {
         count = select(1u, u32(P.ltree.w), full_budget);
@@ -1266,12 +1300,12 @@ fn direct_emitter(o: vec3<f32>, ne: vec3<f32>, s: Surface, lb: Lobes, v: vec3<f3
     } else if (!(P.light_lod.w > 0.0)) {
         return sample_emitter(o, ne, rng_dim(D_EMIT));
     }
-    return sample_emitter_ris(o, ne, count, s, lb, v, rng_dim(D_EMIT));
-}
-
-fn sample_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, v: vec3<f32>, rd: u32) -> ES {
-    let c = draw_emitter_ris(x, n, m, sf, lb, v, false, rd);
-    return eval_emitter_cand(x, n, c.idx, c.b, c.w_area, c.pdf_a);
+    let stratify = (P.execution.w & 1u) != 0u && full_budget && !s.anim;
+    if (stratify) { count = surface_emitter_budget(s.roughness, count); }
+    let c = draw_emitter_ris(o, ne, count, s, lb, v, false, stratify, history, rng_dim(D_EMIT));
+    var sample = eval_emitter_cand(o, ne, c.idx, c.b, c.w_area, c.pdf_a);
+    sample.stratum = c.stratum;
+    return sample;
 }
 
 // One emissive triangle point by the emitter CDF (area x emissive-factor luminance); radiance includes the emissive
@@ -1280,7 +1314,7 @@ fn sample_emitter(x: vec3<f32>, n: vec3<f32>, rd: u32) -> ES {
     return sample_emitter_point(x, emitter_draw(x, n, rd), rd);
 }
 fn sample_emitter_point(x: vec3<f32>, pk: EPick, rd: u32) -> ES {
-    var r = ES(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, 0.0, 0.0);
+    var r = ES();
     let e = pk.e;
     if (pk.p <= 0.0) { return r; } // switched off (power 0)
     let em = emitter_tri_at(bitcast<u32>(e.x));
@@ -1551,7 +1585,7 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     @if(light_pick) if (!take_emit) { emitters = 0u; }
     if (dl_part == DL_REST) { emitters = 0u; }
     if (emitters > 0u) {
-        let es = direct_emitter(o, ne, s, lb, v, cur_depth == 0u);
+        let es = direct_emitter(o, ne, s, lb, v, cur_depth == 0u, vec4<f32>(0.0));
         if (es.pdf_w > 0.0) {
             let f = eval_bsdf(s, lb, v, es.l);
             if (any(f > vec3<f32>(0.0))) {
@@ -1583,7 +1617,7 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
 
 // Camera-hit resampled lights alone (`DL_SAMPLED` for `direct`'s non-reservoir mirror/glass fallback, without compiling
 // directional sun cones or sky environment sampling into `direct`).
-fn direct_light_sampled(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
+fn direct_light_sampled(s: Surface, lb: Lobes, v: vec3<f32>, history: ptr<function, vec4<f32>>) -> vec3<f32> {
     dl_part = DL_SAMPLED;
     dl_spec = vec3<f32>(0.0);
     let o = offset_origin(s.p, s.ng);
@@ -1593,11 +1627,14 @@ fn direct_light_sampled(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     mis_x = o;
     mis_n = ne;
     if (emitters_on() && P.counts.y > 0u) {
-        let es = direct_emitter(o, ne, s, lb, v, true);
+        let es = direct_emitter(o, ne, s, lb, v, true, *history);
         if (es.pdf_w > 0.0) {
             let f = eval_bsdf(s, lb, v, es.l);
             if (any(f > vec3<f32>(0.0))) {
                 let vis = emitter_tr(light_origin(s, o, es.l), es.l, es.dist * 0.999, rng_dim(D_EMIT_VIS));
+                if ((P.execution.w & 2u) != 0u && !s.anim) {
+                    (*history)[es.stratum] = observe_emitter((*history)[es.stratum], vis > 0.0);
+                }
                 if (vis > 0.0) {
                     let frac = split_frac;
                     let wgt = light_mis(es.pdf_w, s, lb, v, es.l) * tr1(vis);

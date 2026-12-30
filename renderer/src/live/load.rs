@@ -49,6 +49,7 @@ pub(super) struct LoadedScene {
     pub(super) extent: f32,
     pub(super) up: gpu::Uploaded,
     pub(super) base: gpu::Params,
+    pub(super) fixed_emitter_budget: bool,
     /// 与本次上传的对象槽同寿命；重建后必须按新槽重新绑定。
     pub(super) camera_clips: Option<camera_clips::Layout>,
     /// GPU table copies that parameter edits rewrite in place (`commit`).
@@ -191,8 +192,9 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     let view = ViewState::new(&sc.camera, Arc::new(sc.preset.clone()));
     let mut base = prep.params;
     // The live view's own count of light-tree candidates at camera hits (ltree.rs `RIS_LIVE`).
+    let emitter_budget = crate::ltree::live_candidates_override();
     if base.ltree[3] > 0.5 {
-        base.ltree[3] = crate::ltree::live_candidates() as f32;
+        base.ltree[3] = emitter_budget.unwrap_or(crate::ltree::RIS_LIVE) as f32;
     }
     base.ltile[3] = super::LIST_CANDIDATES;
     base.cam_fwd[3] = w as f32 / h as f32;
@@ -278,5 +280,5 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
         verts: Holes::new(vertices, vertices + room.tris * 3),
         free_skinned: vec![],
     };
-    Ok((LoadedScene { camera_clips: None, source_images: sc.textures.iter().map(|t|t.rgba.clone()).collect(), timings, triangles, extent, pool_tris, dynamic_verts, skins, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
+    Ok((LoadedScene { camera_clips: None, source_images: sc.textures.iter().map(|t|t.rgba.clone()).collect(), timings, triangles, extent, pool_tris, dynamic_verts, skins, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, fixed_emitter_budget: emitter_budget.is_some(), tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
 }

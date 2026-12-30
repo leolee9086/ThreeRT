@@ -204,13 +204,7 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (has_prev && cp_e >= warm_hi && pv1.x >= 0.0 && pv1.z > 0.0) {
             if (lt_on()) {
-                if (s.roughness >= 0.45) {
-                    m_e = 2u;
-                } else if (s.roughness >= 0.18) {
-                    m_e = 3u;
-                } else {
-                    m_e = max(base_m_e >> 1u, 4u);
-                }
+                m_e = surface_emitter_budget(s.roughness, base_m_e);
             } else {
                 m_e = select(2u, 1u, s.roughness >= 0.35);
             }
@@ -222,10 +216,10 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (has_res_local) {
         lc = draw_local_ris(s, v, s.p, false, ns, n_sh, m_l, true, false, rd_l);
     }
-    var ec = EmitCand(0u, vec2<f32>(0.0), 0.0, 0.0, 0.0);
+    var ec = EmitCand();
     if (has_emit) {
         var dummy_lb: Lobes;
-        ec = draw_emitter_ris(o, s.n, m_e, s, dummy_lb, v, true, rd_e);
+        ec = draw_emitter_ris(o, s.n, m_e, s, dummy_lb, v, true, false, vec4<f32>(0.0), rd_e);
     }
     var c_mid_l = select(0.0, 1.0, has_res_local);
     var c_mid_e = select(0.0, 1.0, has_emit);
@@ -1176,7 +1170,12 @@ fn direct(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= w || gid.y >= h || !surf_room()) { return; }
     let pix = gid.y * w + gid.x;
     let at = surf_load(pix);
-    if (!at.lit) { return; }
+    // 固定视角下直接光蓄水池闲置。只访问本像素的一个 vec4，可原地更新，无邻域反馈。
+    let guide = (P.execution.w & 2u) != 0u;
+    if (!at.lit) {
+        if (guide) { res_store(pix, vec4<f32>(0.0)); }
+        return;
+    }
     rng_start(gid.xy + P.film_window.xy, P.size.z, P.size.w, 0u);
     cur_depth = 0u;
     mirror_path = false;
@@ -1199,7 +1198,10 @@ fn direct(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     if (!took_reservoirs) {
-        c = at.thr * direct_light_sampled(at.s, lb, v);
+        var history = vec4<f32>(0.0);
+        if ((P.execution.w & 4u) != 0u && !at.s.anim) { history = res_load(pix); }
+        c = at.thr * direct_light_sampled(at.s, lb, v, &history);
+        if (guide) { res_store(pix, history); }
     }
     let cs = at.thr * dl_spec;
     // The light tiles' report, beside the deterministic light `main` wrote there.
