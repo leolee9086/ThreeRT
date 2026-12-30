@@ -480,6 +480,21 @@ fn any_tr(o: vec3<f32>, d: vec3<f32>, tmax: f32, rd: u32) -> f32 {
 // ------------------------------------------------------------------------------------------------
 // Surface
 
+const MAT_GLTF_SPECULAR: i32 = 128;
+
+fn specular_proxy(f0: vec3<f32>) -> f32 {
+    return dot(f0, vec3<f32>(0.2126, 0.7152, 0.0722)) / 0.08;
+}
+// 两种缓存都保存已求值的介质 RGB，而非截短 IOR 或亮度均值。平方根编码给暗色更多精度。
+fn pack_gltf_f0(f0: vec3<f32>) -> u32 {
+    let q = vec3<u32>(round(sqrt(saturate(f0)) * 1023.0));
+    return q.x | (q.y << 10u) | (q.z << 20u);
+}
+fn unpack_gltf_f0(v: u32) -> vec3<f32> {
+    let q = vec3<f32>(vec3<u32>(v, v >> 10u, v >> 20u) & vec3<u32>(1023u)) / 1023.0;
+    return q * q;
+}
+
 struct Surface {
     optical_id: u32,
     optical_object: u32,
@@ -491,6 +506,8 @@ struct Surface {
     metallic: f32,
     roughness: f32,
     specular: f32,
+    // w=0 普通标量；1 旧镜面光泽；[2,3] 为 glTF 非金属 F0.rgb、2 + F90。
+    // 不提前混入金属，以免镜面权重或颜色贴图衰减了金属本身。
     sg_f0: vec4<f32>,
     emissive: vec3<f32>,
     front: bool,
@@ -761,6 +778,26 @@ fn emission(m: Material, uv: vec2<f32>, lod: f32) -> vec3<f32> {
     return em;
 }
 
+// Surface emission integrated by both NEE and BSDF sampling is the same
+// function of the hit point. Interpolate *linear* radiance, not the atlas’s
+// sRGB bytes. Its gutters already implement repeat and clamp at the boundary.
+fn emission_at_point(m: Material, uv: vec2<f32>) -> vec3<f32> {
+    let id = m.tex1.x;
+    if (!has(F_TEX) || id < 0 || all(m.emissive.rgb <= vec3<f32>(0.0))) { return m.emissive.rgb; }
+    let tile = tex_info_at(u32(id) * 2u);
+    let info = tex_info_at(u32(id) * 2u + 1u);
+    let f = select(clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), fract(uv), info.y > 0.5);
+    let p = (tile.xy + tile.zw * f) * vec2<f32>(textureDimensions(textures, 0)) - 0.5;
+    let ij = vec2<i32>(floor(p));
+    let layer = i32(info.x);
+    let a = srgb_to_linear(textureLoad(textures, ij, layer, 0).rgb);
+    let b = srgb_to_linear(textureLoad(textures, ij + vec2<i32>(1, 0), layer, 0).rgb);
+    let c = srgb_to_linear(textureLoad(textures, ij + vec2<i32>(0, 1), layer, 0).rgb);
+    let d = srgb_to_linear(textureLoad(textures, ij + vec2<i32>(1, 1), layer, 0).rgb);
+    let w = fract(p);
+    return m.emissive.rgb * mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+}
+
 // 候选阶段只需介质身份与几何朝向，避免访问完整表面的纹理、切线和着色模型。
 struct OpticalCandidate { optical_id: u32, optical_object: u32, front: bool, ng: vec3<f32> }
 @if(hwrt) fn optical_candidate(h: Hit,d: vec3<f32>) -> OpticalCandidate {
@@ -869,7 +906,13 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         if (m.tex1.y >= 0) { base *= mix(1.0, tex(m.tex1.y, uv, lod).r, m.mp[7].x); }
         if (m.mt[7] >= 0) { spec *= tex(m.mt[7], uv, lod).r; }
     }
-    s.emissive = emission(m, uv, lod) * obj_power(a);
+    // Only visible primary emitters use the camera footprint. A path hitting
+    // a mesh light must not get a different texture from light sampling.
+    if (cur_depth != 0u && m.tex1.w == 0) {
+        s.emissive = emission_at_point(m, uv) * obj_power(a);
+    } else {
+        s.emissive = emission(m, uv, lod) * obj_power(a);
+    }
     // Where what the surface shows is a display value (`no_tonemap_scale`): to the camera's own ray.
     var shown = cur_depth == 0u;
     // three.js MeshBasicMaterial: its colour to camera rays and mirror-like paths, lit by nothing, lighting nothing
@@ -892,9 +935,11 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     var pn_dev = 0.0;
     if (has(F_TEX) && m.tex0.y >= 0 && near) {
         let tn = tex(m.tex0.y, uv, lod).xyz * 2.0 - 1.0;
-        // Normal-map mip variance -> microfacet slope variance: sub-pixel normal bumps that average down in `tex`
-        // widen the specular lobe instead of sparkling under sub-pixel camera jitter.
-        if (LIVE && approx(A_PATH_REG)) {
+        // 交互时用法线长度近似像素内方差。静止首命中已有逐帧亚像素积分，
+        // 8 位法线量化造成的长度误差若再转为斜率方差，会在光滑地砖上变成碎高光。
+        // 透射界面的粗糙度还决定玻璃链路，沿用原判据。
+        let sampled_surface = P.execution.z != 0u && cur_depth == 0u && m.layer.x <= 0.0;
+        if (LIVE && approx(A_PATH_REG) && !sampled_surface) {
             let r_len = clamp(length(tn), 0.1, 1.0);
             nvar_a2 = clamp(2.0 * m.params.w * m.params.w * (1.0 - r_len) / r_len, 0.0, 1.0);
         }
@@ -942,8 +987,9 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     if (shown) { s.emissive *= no_tonemap_scale(m); }
     if (nvar_a2 > 0.0 && !(has(F_GLASS) && m.layer.x > 0.0 && rough < GLASS_DELTA)) {
         let rc = clamp(rough, 0.02, 1.0);
+        // 方差只会拓宽波瓣；上限只能限制增量，不能把粗糙表面磨亮。
         let a2_new = min(rc * rc * rc * rc + nvar_a2, 0.25);
-        rough = sqrt(sqrt(a2_new));
+        rough = max(rc, sqrt(sqrt(a2_new)));
     }
     s.ior = 1.5;
     if (has(F_GLASS)) {
@@ -962,6 +1008,27 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     s.base = base;
     s.roughness = clamp(rough, 0.02, 1.0);
     s.metallic = clamp(metal, 0.0, 1.0);
+    if ((m.tex1.z & MAT_GLTF_SPECULAR) != 0 && s.transmission == 0.0) {
+        var tint = m.mp[0].rgb;
+        if (has(F_TEX)) {
+            let color_map = m.mt[0];
+            let weight_map = m.mt[1];
+            if (color_map >= 0) {
+                let c = tex(color_map, uv, lod);
+                tint *= srgb_to_linear(c.rgb);
+                if (weight_map == color_map) { spec *= c.a; }
+            }
+            if (weight_map >= 0 && weight_map != color_map) { spec *= tex(weight_map, uv, lod).a; }
+        }
+        // 不透明场景可能根本没有 F_GLASS，必须直接读取原始 IOR。
+        let eta = max(m.layer.y, 1.0);
+        let r = (eta - 1.0) / (eta + 1.0);
+        let weight = saturate(spec);
+        let f0 = saturate((r * r) * tint) * weight;
+        s.sg_f0 = vec4<f32>(f0, 2.0 + weight);
+        // 标量只给 RIS 的亮度代理。真实求值、采样和能量划分共用 RGB 与 F90。
+        spec = specular_proxy(f0);
+    }
     s.specular = spec;
     s.ng = ng;
     s.n = n;

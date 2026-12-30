@@ -160,6 +160,13 @@ fn film_index(q: u32) -> u32 {
     return xy.y * L.film.z + xy.x;
 }
 
+// Independent pixel phase and temporal increment. 40503 / 2^32 turns per frame
+// left the integer Vogel taps almost frozen. Wrap before converting to float;
+// use the full film index so tiled and full-frame histories agree.
+fn reconstruction_phase(q: u32) -> u32 {
+    return hash32(film_index(q)) + L.size.z * 0x9e3779b9u;
+}
+
 // 块内坐标只用于寻址。射线和反投影共享整幅相机；换块时宿主已重置历史。
 fn film_plane(c: Cam, local: vec2<f32>) -> vec3<f32> {
     let ndc = ((local + vec2<f32>(L.film.xy)) / vec2<f32>(L.film.zw) * 2.0 - 1.0) * vec2<f32>(1.0, -1.0);
@@ -395,7 +402,7 @@ fn refl(@builtin(global_invocation_id) gid: vec3<u32>) {
             let v = -d;
             let nov = max(dot(n, v), 1e-4);
             let radius = clamp(rough * 24.0, 1.0, 10.0);
-            let rot = f32((film_index(i) * 2654435761u + L.size.z * 40503u) >> 8u) / 16777216.0 * 6.2831853;
+            let rot = f32(reconstruction_phase(i) >> 8u) / 16777216.0 * 6.2831853;
             var sum = vec3<f32>(0.0);
             var wsum = 0.0;
             var tsum = 0.0;

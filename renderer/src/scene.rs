@@ -19,6 +19,8 @@ pub const MAT_UNLIT: i32 = 4;
 pub const MAT_THIN_WALLED: i32 = 8;
 /// 显式光滑介质边界，静态材质使用 mp[5..=6]，与自定义函数互斥。
 pub const MAT_INTERIOR: i32 = 64;
+/// 不透明 glTF 介质：mp[0] 存线性镜面 RGB，params.z 可编辑强度，mt[0..2] 存颜色图和强度图。
+pub const MAT_GLTF_SPECULAR: i32 = 128;
 /// Exposure-compensated display-referred emission / unlit (`!desc::Material::tone_mapped`).
 pub const MAT_NO_TONEMAP: i32 = 16;
 pub const TRI_NO_SHADOW: u32 = 1;
@@ -1474,6 +1476,13 @@ pub fn model_key(uri: &str, functions: &[desc::ModelFunction]) -> String {
 pub fn apply_shader(gm: &mut GpuMaterial, sh: &desc::ShaderRef, shaders: &HashMap<String, i32>, tex: &mut dyn FnMut(u32, bool) -> Result<i32>) -> Result<()> {
     let f = *shaders.get(sh.id.as_str()).ok_or_else(|| anyhow!("unknown material function {}", sh.id))?;
     anyhow::ensure!(gm.tex1[2] & MAT_INTERIOR == 0, "显式介质与材质函数不可共享参数槽");
+    // 自定义着色器独占 mp/mt；回到它原有的标量镜面输入，不能把函数参数解作贴图。
+    if gm.tex1[2] & MAT_GLTF_SPECULAR != 0 {
+        gm.tex1[2] &= !MAT_GLTF_SPECULAR;
+        gm.params[2] = 0.5;
+        gm.mp[0] = [0.0; 4];
+        gm.mt = [-1; 8];
+    }
     gm.tex1[3] = f + 1;
     for (k, v) in sh.params.iter().take(32).enumerate() {
         gm.mp[k / 4][k % 4] = *v;
@@ -2431,6 +2440,19 @@ pub fn gltf_material(gm: Option<gltf::Material>, images: &[Arc<image::RgbaImage>
         out.params[1] = 1.0 - s.glossiness_factor();
         let [r,g,b] = s.specular_factor();
         out.mp[0] = [r,g,b,s.glossiness_factor()];
+    } else if let Some(s) = gm.specular().filter(|_| !unlit && out.layer[0] == 0.0) {
+        // 透射界面仍走原有反射/折射成对求值，不能只改反射一侧。
+        let [r, g, b] = s.specular_color_factor();
+        out.tex1[2] |= MAT_GLTF_SPECULAR;
+        out.mp[0] = [r, g, b, 0.0];
+        out.params[2] = s.specular_factor();
+        out.mt = [-1; 8];
+        let color = s.specular_color_texture().map(|v| v.texture());
+        let weight = s.specular_texture().map(|v| v.texture());
+        // 同图只建一份带 sRGB mip 的纹理；它的 alpha 始终线性。
+        let shared = color.as_ref().zip(weight.as_ref()).is_some_and(|(c, w)| c.index() == w.index());
+        out.mt[0] = tex(color, true)?;
+        out.mt[1] = if shared { out.mt[0] } else { tex(weight, false)? };
     }
     // 光学边界必须显式声明。现阶段只接无涂层、无纹理的纯介质界面，不猜测原有资产。
     if let Some(value) = gm.extension_value("RAYWEFT_interior") {
@@ -2898,6 +2920,10 @@ pub fn tri_attr(n: [Vec3; 3], uv: [Vec2; 3], tangent: Option<CornerTangents>, ma
         t2: t(2),
     }
 }
+
+#[cfg(test)]
+#[path = "specular_tests.rs"]
+mod specular_tests;
 
 #[cfg(test)]
 #[test]

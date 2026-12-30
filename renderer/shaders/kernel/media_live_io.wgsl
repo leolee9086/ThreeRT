@@ -871,6 +871,7 @@ const SURF_ANIM: u32 = 4u;
 const SURF_CHAIN: u32 = 8u;
 const SURF_ODD: u32 = 16u;
 const SURF_THIN: u32 = 32u;
+const SURF_GLTF_SPECULAR: u32 = 64u;
 fn surf_at(pix: u32) -> u32 { return (2u + select(0u, CHAIN_VECS, has_chain_room())) * P.size.x * P.size.y + pix * SURF_VECS; }
 // (Where the frame says it runs the pass, `P.jitter.w`, and there are such lights now: emitters that are on, more
 // shadow-casting local lights than a camera hit sums exactly. Else the paths leave no surface and the pass has
@@ -916,8 +917,16 @@ fn surf_store(pix: u32, s: Surface, thr: vec3<f32>, chain: u32) {
     // (The list's first entry is a multiple of LT_LIST, its length under it: one number, as `finish`'s record has it.)
     first_vec_store(at + 2u, vec4<f32>(thr, f32(lt_list + lt_list_n)));
     let fl = SURF_LIT | select(0u, SURF_FRONT, s.front) | select(0u, SURF_ANIM, s.anim) | select(0u, SURF_CHAIN, chain > 0u) | select(0u, SURF_ODD, (chain & 1u) == 1u) | select(0u, SURF_THIN, s.thin);
-    first_vec_store(at + 3u, vec4<f32>(pair_pack(s.roughness, s.metallic, 8u), pair_pack(s.specular, s.transmission, 12u), pair_pack(s.coat_rough, s.coat, 8u),
-                                         f32(fl) * 65536.0 + round(saturate((s.ior - 1.0) * 0.25) * 65535.0)));
+    var st = pair_pack(s.specular, s.transmission, 12u);
+    var fi = f32(fl) * 65536.0 + round(saturate((s.ior - 1.0) * 0.25) * 65535.0);
+    if (s.sg_f0.w >= 2.0) {
+        // 不透明扩展无需传输/折射参数：复用 24 + 16 位，RGB 和权重各 10 位。
+        let rgb = pack_gltf_f0(s.sg_f0.rgb);
+        let weight = u32(round((s.sg_f0.w - 2.0) * 1023.0));
+        st = f32(rgb & 0xffffffu);
+        fi = f32(((fl | SURF_GLTF_SPECULAR) << 16u) | (weight << 6u) | (rgb >> 24u));
+    }
+    first_vec_store(at + 3u, vec4<f32>(pair_pack(s.roughness, s.metallic, 8u), st, pair_pack(s.coat_rough, s.coat, 8u), fi));
 }
 fn surf_load(pix: u32) -> Lit {
     let at = surf_at(pix);
@@ -942,6 +951,14 @@ fn surf_load(pix: u32) -> Lit {
     s.coat_rough = cc.x;
     s.coat = cc.y;
     s.ior = 1.0 + 4.0 * (d.w - f32(fl) * 65536.0) / 65535.0;
+    if ((fl & SURF_GLTF_SPECULAR) != 0u) {
+        let low = u32(d.w) & 0xffffu;
+        let rgb = unpack_gltf_f0(u32(d.y) | ((low & 63u) << 24u));
+        s.sg_f0 = vec4<f32>(rgb, 2.0 + f32(low >> 6u) / 1023.0);
+        s.specular = specular_proxy(rgb);
+        s.transmission = 0.0;
+        s.ior = 1.5; // 非透射分支不再由 IOR 计算反射率。
+    }
     s.thin = (fl & SURF_THIN) != 0u;
     s.emissive = vec3<f32>(0.0);
     s.front = (fl & SURF_FRONT) != 0u;

@@ -584,6 +584,9 @@ impl LiveCore {
                 && self.rays
                 && k == 0
                 && self.light_reuse
+                // 静止时历史已在传感器累积，重复抽中同一发光纹素会留下成片相关噪声。
+                // 让 direct 每帧从灯树独立采样；漫游和纯解析光场景保留原有复用。
+                && !(fixed_sensor && p.counts[1] > 0)
                 && (kernel.approx & gpu::A_PATH_REG != 0)
                 && self.lreuse_cap >= iw * ih;
             let multi_ireuse = g.is_native_tier()

@@ -18,7 +18,7 @@ struct EmitTarget {
     ok: bool,
 };
 
-fn load_emit_target(idx: u32) -> EmitTarget {
+fn load_emit_target(idx: u32, bb: vec2<f32>) -> EmitTarget {
     var z: EmitTarget;
     z.ok = false;
     if (idx >= P.counts.y) { return z; }
@@ -31,7 +31,7 @@ fn load_emit_target(idx: u32) -> EmitTarget {
     let m = material_at(material_of(a, em.inst));
     let pw = obj_power(a);
     if (pw <= 0.0) { return z; }
-    var le = luminance(m.emissive.rgb) * pw;
+    var le = emitter_score(m, a, bb) * pw;
     if (le <= 0.0) {
         if (has(F_FUNC) && m.tex1.w > 0) { le = max(pw, 1e-3); } else { return z; }
     }
@@ -300,7 +300,7 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let j_idx = u32(pv1.x);
                     if (j_idx < P.counts.y) {
                         let j_b = pair_unpack(pv1.y, 12u);
-                        let j_et = load_emit_target(j_idx);
+                        let j_et = load_emit_target(j_idx, j_b);
                         if (j_et.ok) {
                             let ph_0 = eval_emit_target(j_et, s.p, s.n, s.ng, v, s_blum, s.roughness, s.metallic, s.specular, j_b);
                             let ph_p = eval_emit_target(j_et, pp, pn, pn, pv, p_blum, p_rough, p_metal, p_spec, j_b);
@@ -444,7 +444,7 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
         pick_e = u32(self_v1.x);
         pick_b = pair_unpack(self_v1.y, 12u);
         w_emit = self_v1.z;
-        self_et = load_emit_target(pick_e);
+        self_et = load_emit_target(pick_e, pick_b);
         ph0_e = eval_emit_target(self_et, s.p, s.n, s.ng, v, s_blum, s.roughness, s.metallic, s.specular, pick_b);
         if (!(ph0_e > 0.0)) { w_emit = 0.0; }
     }
@@ -568,16 +568,12 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
                         let j_b = pair_unpack(nv1.y, 12u);
                         var ph_0 = 0.0;
                         var ph_j = 0.0;
-                        if (adapt_dir && j_idx == pick_e && self_et.ok) {
-                            if (nv1.y == self_v1.y && ph0_e > 0.0 && w_emit > 0.0) {
-                                ph_0 = ph0_e;
-                                ph_j = ph0_j_saved;
-                            } else {
-                                ph_0 = eval_emit_target(self_et, s.p, s.n, s.ng, v, s_blum, s.roughness, s.metallic, s.specular, j_b);
-                                ph_j = eval_emit_target(self_et, nb.p, nb.n, nb.n, nb.v, nm.x, nm.y, nm.z, nm.w, j_b);
-                            }
+                        // Two points on one textured triangle need not emit the same radiance.
+                        if (adapt_dir && j_idx == pick_e && self_et.ok && nv1.y == self_v1.y && ph0_e > 0.0 && w_emit > 0.0) {
+                            ph_0 = ph0_e;
+                            ph_j = ph0_j_saved;
                         } else {
-                            let j_et = load_emit_target(j_idx);
+                            let j_et = load_emit_target(j_idx, j_b);
                             if (j_et.ok) {
                                 ph_0 = eval_emit_target(j_et, s.p, s.n, s.ng, v, s_blum, s.roughness, s.metallic, s.specular, j_b);
                                 ph_j = eval_emit_target(j_et, nb.p, nb.n, nb.n, nb.v, nm.x, nm.y, nm.z, nm.w, j_b);
@@ -646,7 +642,7 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
                 if (!adapt_dir) {
                     pick_pdf = emitter_pmf(pick_e, em, o, ne) / (0.5 * a2_sel);
                     pre_ok = pick_pdf > 0.0;
-                    if (pre_ok) { le = emitter_radiance(em, pick_b.x, pick_b.y, l); }
+                    if (pre_ok) { le = emitter_radiance(em, pick_b.x, pick_b.y, l, dist); }
                 }
                 if (pre_ok) {
                     let f = eval_bsdf(s, lb, v, l);
@@ -659,7 +655,7 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
                             }
                             if (pick_pdf > 0.0) {
                                 if (adapt_dir) {
-                                    le = emitter_radiance(em, pick_b.x, pick_b.y, l);
+                                    le = emitter_radiance(em, pick_b.x, pick_b.y, l, dist);
                                 }
                                 let pdf_w = pick_pdf * d2 / cos_l;
                                 let wgt = light_mis(pdf_w, s, lb, v, l) * tr1(vis);

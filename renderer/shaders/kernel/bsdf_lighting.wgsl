@@ -48,8 +48,29 @@ fn env_brdf_approx(roughness: f32, nov: f32) -> vec2<f32> {
 struct SpecTerms { f90: f32, w: vec3<f32>, e: vec3<f32> };
 fn spec_terms(f0: vec3<f32>, e: vec2<f32>, comp: f32) -> SpecTerms {
     let f90 = clamp(dot(f0, vec3<f32>(50.0 / 3.0)), 0.0, 1.0);
+    return spec_terms_f90(f0, f90, e, comp);
+}
+fn spec_terms_f90(f0: vec3<f32>, f90: f32, e: vec2<f32>, comp: f32) -> SpecTerms {
     let w = 1.0 + f0 * (comp * (1.0 / max(e.x + e.y, 1e-3) - 1.0));
     return SpecTerms(f90, w, (f0 * e.x + f90 * e.y) * w);
+}
+
+// 真正的 BSDF 与快速缓存共用反射率和能量划分；二者仅方向反照率表的来源不同。
+struct BaseTerms { f0: vec3<f32>, spec: SpecTerms, kd: vec3<f32> };
+fn base_terms(s: Surface, legacy_f0: f32, e: vec2<f32>) -> BaseTerms {
+    if (s.sg_f0.w >= 2.0) {
+        // KHR_materials_specular 的权重也控制 F90。零 F0 不等于零掠射反射。
+        let weight = s.sg_f0.w - 2.0;
+        let f0 = mix(s.sg_f0.rgb, s.base, s.metallic);
+        let st = spec_terms_f90(f0, mix(weight, 1.0, s.metallic), e, P.misc.z);
+        // 只给介质保留漫反射：按最大的介质通道扣除方向能量，避免金属底色重复衰减。
+        let fd = max(s.sg_f0.x, max(s.sg_f0.y, s.sg_f0.z));
+        let ed = spec_terms_f90(vec3<f32>(fd), weight, e, P.misc.z).e.x;
+        return BaseTerms(f0, st, vec3<f32>(saturate(1.0 - ed)));
+    }
+    let f0 = select(mix(vec3<f32>(legacy_f0), s.base, s.metallic), s.sg_f0.rgb, s.sg_f0.w > 0.0);
+    let st = spec_terms(f0, e, P.misc.z);
+    return BaseTerms(f0, st, 1.0 - st.e);
 }
 
 // Base layer: diffuse + GGX specular (e_spec: the specular's directional albedo; kd: what it leaves the diffuse
@@ -209,17 +230,18 @@ fn lobes(s: Surface, nov: f32) -> Lobes {
         f0 = r * r;
         if (s.thin) { f0 = (2.0 * f0) / (1.0 + f0); }
     }
-    l.f0 = select(mix(vec3<f32>(f0), s.base, s.metallic), s.sg_f0.rgb, s.sg_f0.w > 0.0);
     // The specular lobe's grazing reflectance, its multiple-scattering scale (P.misc.z of it) and its directional
     // albedo (`spec_terms`); the diffuse under it gets what the lobe does not reflect toward the view, 1 - E_spec
     // (the specular's missing energy modulates the diffuse: Kulla & Conty 2017, "Microfacet Dielectrics - Diffuse
     // Term"; here by the view's albedo alone, not theirs of both directions).
     let el = energy_lookup(s.roughness, nov);
-    let st = spec_terms(l.f0, el, P.misc.z);
+    let bt = base_terms(s, f0, el);
+    l.f0 = bt.f0;
+    let st = bt.spec;
     l.f90 = vec3<f32>(st.f90);
     l.w = st.w;
     l.e_spec = st.e;
-    l.kd = 1.0 - l.e_spec;
+    l.kd = bt.kd;
     if (has(F_GLASS) && t > 0.0) {
         // The share that is not the dielectric keeps this specular lobe (the diffuse, 1 - t of it already, under it).
         l.w *= 1.0 - t;
@@ -1047,18 +1069,32 @@ fn local_lights(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, x: vec3<f32>,
 struct ES { le: vec3<f32>, l: vec3<f32>, dist: f32, pdf_w: f32, w: f32 };
 
 // Emitted radiance of an emitter at (b1, b2) toward -l (emissive map, animation, material function, node power).
-fn emitter_radiance(em: EmitterTri, b1: f32, b2: f32, l: vec3<f32>) -> vec3<f32> {
+fn emitter_radiance(em: EmitterTri, b1: f32, b2: f32, l: vec3<f32>, dist: f32) -> vec3<f32> {
     let a = emitter_attrs(em);
     let m = material_at(material_of(a, em.inst));
-    // 5 cm footprint: a blurred texel is plenty for lighting and keeps NEE cheap.
+    // The shadow ray stops before the selected triangle: test its own cutout.
+    if (m.uv2.w != 0.0 && !alpha_pass(em.tri, em.inst, em.part, b1, b2, dist)) {
+        return vec3<f32>(0.0);
+    }
     let pw = obj_power(a);
-    var le = emission(m, mesh_uv(a, m, b1, b2), mesh_lod(mesh_density(em.e1, em.e2, a, m), 0.0025, 1.0)) * pw;
+    var le = emission_at_point(m, mesh_uv(a, m, b1, b2)) * pw;
     if (has(F_FUNC) && m.tex1.w > 0) {
         var mb = mat_base(m);
         mb.emissive *= pw;
         le = emissive_material_function(m.tex1.w - 1, mat_in_at(em.tri, em.inst, em.part, b1, b2, -l, log2(0.05)), m, mb).emissive;
     }
     return le;
+}
+
+// A cheap proposal score evaluated at the selected UV. Retain support for
+// quantized reservoir coordinates, updates and very small luminous texels.
+// The final estimate always uses emission_at_point, not this approximation.
+fn emitter_score(m: Material, a: TriAttr, uv_b: vec2<f32>) -> f32 {
+    let nominal = luminance(m.emissive.rgb);
+    if (!has(F_TEX) || m.tex1.x < 0 || m.tex1.w != 0) { return nominal; }
+    let uv = mesh_uv(a, m, uv_b.x, uv_b.y);
+    let texel = srgb_to_linear(tex_level(m.tex1.x, uv, 0.0).rgb);
+    return max(nominal * (1.0 / 128.0), luminance(m.emissive.rgb * texel));
 }
 
 // Camera-ray hits: RIS over `m` candidates from the emitter CDF, resampled by emitted luminance x geometry term at x
@@ -1096,7 +1132,7 @@ fn emit_target_ph_em(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, ba
     let m = material_at(material_of(a, em.inst));
     let pw = obj_power(a);
     if (pw <= 0.0) { return 0.0; }
-    var le = luminance(m.emissive.rgb) * pw;
+    var le = emitter_score(m, a, bb) * pw;
     if (le <= 0.0) {
         if (has(F_FUNC) && m.tex1.w > 0) { le = max(pw, 1e-3); } else { return 0.0; }
     }
@@ -1149,7 +1185,14 @@ fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, 
             if (m > 1u) { g = abs(dot(ln, l)) * luminance(eval_bsdf(sf, lb, v, l)) / d2; }
             // The target: emitted luminance x power (the entry's weight over the area and the light LOD it was weighed
             // with) x G. The weight: the target over the density of the point.
-            ph = pk.w / (e.w * emitter_lod(em)) * g;
+            // pk.w now includes a per-triangle map guide, not actual Le.
+            var score = pk.w / max(e.w * emitter_lod(em), 1e-20);
+            if (has(F_TEX) && m > 1u) {
+                let a = emitter_attrs(em);
+                let mat = material_at(material_of(a, em.inst));
+                if (mat.tex1.x >= 0 && mat.tex1.w == 0) { score = emitter_score(mat, a, qb) * obj_power(a); }
+            }
+            ph = score * g;
         }
         let pdf_a = pk.p / (0.5 * a2);
         let w = ph / pdf_a;
@@ -1187,7 +1230,7 @@ fn eval_emitter_cand(x: vec3<f32>, n: vec3<f32>, idx: u32, b: vec2<f32>, w_area:
         pick_pdf = emitter_pmf(idx, em, x, n) / (0.5 * a2_sel);
     }
     if (!(pick_pdf > 0.0)) { return r; }
-    r.le = emitter_radiance(em, b.x, b.y, l);
+    r.le = emitter_radiance(em, b.x, b.y, l, dist);
     r.l = l;
     r.dist = dist;
     r.pdf_w = pick_pdf * d2 / cos_l;
@@ -1259,7 +1302,7 @@ fn sample_emitter_point(x: vec3<f32>, pk: EPick, rd: u32) -> ES {
     var cos_l = dot(ln, -l);
     if (!emitter_is_card(em)) { cos_l = abs(cos_l); }
     if (cos_l <= 0.0 || (has(F_PEMIT) && !(cos_l > 0.0))) { return r; } // also a particle not shown (no area: NaN)
-    r.le = emitter_radiance(em, b1, b2, l);
+    r.le = emitter_radiance(em, b1, b2, l, dist);
     r.l = l;
     r.dist = dist;
     r.pdf_w = pk.p / area * d2 / cos_l;

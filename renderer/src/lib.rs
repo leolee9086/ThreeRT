@@ -26,6 +26,7 @@ pub mod assets;
 pub mod host;
 pub mod indexed;
 pub mod live;
+mod emission_map;
 pub mod ltree;
 pub mod merged;
 pub mod post;
@@ -106,6 +107,8 @@ pub struct EmitterTri {
     pub mat: u32,
     pub obj: u32,
     pub area: f32,
+    /// Relative importance only. Never multiply physical area or emitted radiance by this.
+    pub map_weight: f32,
     /// Centroid (light LOD: distance to the reference camera position).
     pub c: [f32; 3],
     /// On a moving object: no light LOD, its centroid would go stale (the kernel skips it too).
@@ -165,6 +168,7 @@ pub struct GpuEmitterTri {
     pub flags: u32,
     /// With `EMITTER_NOMINAL`: the area it is weighed by (f32 bits).
     pub nominal: u32,
+    /// Proposal-only map weight (f32 bits). A cleared slot means unity.
     pub spare: u32,
 }
 
@@ -174,7 +178,7 @@ impl GpuEmitterTri {
         let v = |r: usize| [rows[r][0], rows[r][1], rows[r][2]];
         // (As a hit has it: with an instance its section, without one its row, which is its triangle's.)
         let part = if e.inst == NO_INST { e.tri } else { e.part };
-        GpuEmitterTri { v0: v(0), tri: e.tri, e1: v(1), inst: e.inst, e2: v(2), code: code | if e.moves { EMITTER_MOVES } else { 0 }, part, flags: emitter_flags(e), nominal: if e.nominal { e.area.to_bits() } else { 0 }, spare: 0 }
+        GpuEmitterTri { v0: v(0), tri: e.tri, e1: v(1), inst: e.inst, e2: v(2), code: code | if e.moves { EMITTER_MOVES } else { 0 }, part, flags: emitter_flags(e), nominal: if e.nominal { e.area.to_bits() } else { 0 }, spare: e.map_weight.to_bits() }
     }
 
     /// As `new`, from its vertices.
@@ -200,7 +204,7 @@ impl GpuEmitterTri {
 /// object's copy not shown) keep their mesh's own area: its object has no power, so they weigh nothing, and the light
 /// tree has them (`switchable_power`) for when the copy is shown.
 pub fn instance_emitters(inst: &scene::Instance, record: u32, tris: &[[glam::Vec3A; 3]], first: u32, numbered: &dyn Fn(usize) -> Option<(usize, u32, u32)>, count: usize, materials: &[scene::GpuMaterial], moves: bool, nominal: Option<f32>) -> Vec<(EmitterTri, [glam::Vec3A; 3])> {
-    let dead = EmitterTri { tri: first, mat: 0, obj: inst.object, area: 0.0, c: [0.0; 3], moves, nominal: false, in_tree: false, inst: record, part: 0, card: false };
+    let dead = EmitterTri { tri: first, mat: 0, obj: inst.object, map_weight: 1.0, area: 0.0, c: [0.0; 3], moves, nominal: false, in_tree: false, inst: record, part: 0, card: false };
     let mut out = vec![(dead, [glam::Vec3A::ZERO; 3]); count];
     for (k, t) in tris.iter().enumerate() {
         let Some((slot, mat, part)) = numbered(k) else { continue };
@@ -249,7 +253,7 @@ impl EmitterRuns {
 pub fn emitter_power(e: &EmitterTri, materials: &[scene::GpuMaterial], objects: &[[f32; 4]], stride: usize) -> f32 {
     let m = &materials[e.mat as usize];
     let lum = 0.2126 * m.emissive[0] + 0.7152 * m.emissive[1] + 0.0722 * m.emissive[2];
-    e.area * lum * objects.get(e.obj as usize * stride).map_or(1.0, |o| o[3])
+    e.area * e.map_weight * lum * objects.get(e.obj as usize * stride).map_or(1.0, |o| o[3])
 }
 
 /// An emitter's power with its object switched on: its power now, or at full power if its object is off (0). What the
@@ -655,7 +659,10 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
         let (a, b) = (m.first as usize, (m.first + m.count) as usize);
         let attrs = &sc.attrs[a..b];
         let numbered = |k: usize| scene::section_slot(&attrs[k], &rows, &starts);
-        for (e, w) in instance_emitters(&sc.instances[r], r as u32, &sc.pool_tris[a..b], a as u32, &numbered, count as usize, &sc.materials, moving.contains(&(r as u32)) || sc.instances[r].masked || area.is_some(), area) {
+        for (mut e, w) in instance_emitters(&sc.instances[r], r as u32, &sc.pool_tris[a..b], a as u32, &numbered, count as usize, &sc.materials, moving.contains(&(r as u32)) || sc.instances[r].masked || area.is_some(), area) {
+            if !e.moves && e.area > 0.0 {
+                e.map_weight = emission_map::proposal(&sc.attrs[e.tri as usize], &sc.materials[e.mat as usize], &sc.textures);
+            }
             gpu_emitter_tris.push(GpuEmitterTri::of(&e, w, 0));
             emitter_tris.push(e);
         }
@@ -1476,7 +1483,7 @@ mod light_lod_tests {
         // the one a load with all of them on builds: the plain build's, its powers summed bottom-up.
         let mats = [scene::GpuMaterial { emissive: [1.0, 1.0, 1.0, 0.0], ..Default::default() }];
         let tris: Vec<EmitterTri> = (0..600u32)
-            .map(|i| EmitterTri { tri: i, mat: 0, obj: (i % 6 != 0) as u32, area: 0.5, c: [2.0 * i as f32 + 1.0 / 3.0, 1.0 / 3.0, 0.0], moves: false, nominal: false, in_tree: false, inst: NO_INST, part: 0, card: false })
+            .map(|i| EmitterTri { tri: i, mat: 0, obj: (i % 6 != 0) as u32, map_weight: 1.0, area: 0.5, c: [2.0 * i as f32 + 1.0 / 3.0, 1.0 / 3.0, 0.0], moves: false, nominal: false, in_tree: false, inst: NO_INST, part: 0, card: false })
             .collect();
         let verts: Vec<[f32; 4]> = (0..600).flat_map(|i| [[2.0 * i as f32, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]).collect();
         let (off, on) = ([[0.0, 0.0, 0.0, 1.0], [0.0; 4]], [[0.0, 0.0, 0.0, 1.0]; 2]);
@@ -1509,7 +1516,7 @@ mod light_lod_tests {
         let mut unit = || (rnd() >> 8) as f32 / (1 << 24) as f32;
         let mats: Vec<scene::GpuMaterial> = (0..4).map(|k| scene::GpuMaterial { emissive: [k as f32 * 3.0, k as f32, 0.5 * k as f32, 0.0], ..Default::default() }).collect();
         let tris: Vec<EmitterTri> = (0..3000)
-            .map(|i| EmitterTri { tri: i, mat: if i % 9 == 0 { 0 } else { 1 + i % 3 }, obj: 0, area: 10f32.powf(-6.0 * unit()), c: [300.0 * unit(), 5.0, 100.0 * unit()], moves: i % 50 == 0, nominal: false, in_tree: false, inst: NO_INST, part: 0, card: false })
+            .map(|i| EmitterTri { tri: i, mat: if i % 9 == 0 { 0 } else { 1 + i % 3 }, obj: 0, map_weight: 1.0, area: 10f32.powf(-6.0 * unit()), c: [300.0 * unit(), 5.0, 100.0 * unit()], moves: i % 50 == 0, nominal: false, in_tree: false, inst: NO_INST, part: 0, card: false })
             .collect();
         let (t, total, _) = emitter_cdf(&tris, &emitter_order(&tris, None), &mats, &[], 3, [20.0, 0.0, 30.0, 10.0], EmitterCull::default());
         let n = tris.len() as u32;

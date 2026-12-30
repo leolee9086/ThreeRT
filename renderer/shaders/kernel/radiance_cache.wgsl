@@ -492,9 +492,9 @@ fn fast_cache_reflectance(s: Surface, nov: f32) -> vec3<f32> {
         let rr = (s.ior - 1.0) / (s.ior + 1.0);
         f0_s = rr * rr;
     }
-    let f0 = select(mix(vec3<f32>(f0_s), s.base, s.metallic), s.sg_f0.rgb, s.sg_f0.w > 0.0);
-    var e_spec = spec_terms(f0, env_brdf_approx(s.roughness, nov), P.misc.z).e;
-    let kd = 1.0 - e_spec;
+    let bt = base_terms(s, f0_s, env_brdf_approx(s.roughness, nov));
+    var e_spec = bt.spec.e;
+    let kd = bt.kd;
     if (has(F_GLASS) && t > 0.0) { e_spec *= 1.0 - t; }
     var r = diffuse * kd + e_spec;
     if (has(F_GLASS) && t > 0.0) {
@@ -728,6 +728,7 @@ const DF_RESOLVE: u32 = 32u;  // the reflection resolve takes the specular share
 const DF_REFL_RAY: u32 = 64u; // the camera hit's sample was a specular-lobe ray
 const DF_JRESOLVE: u32 = 128u; // joint-denoiser specular ray resolve in `surface_guides`
 const DF_WARM_SURF: u32 = 16384u; // `main` pre-packed `s` + warm `e.rgb` directly into `deferred.recs`
+const DF_GLTF_SPECULAR: u32 = 32768u; // 暖缓存和训练记录复用原有空位，冷缓存仍重新求值。
 
 const IREUSE_M_MAX: f32 = 10.0;
 const IREUSE_J_MAX: f32 = 3.0;
@@ -801,7 +802,11 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
         s.roughness = n_r.w;
         s.metallic = r4.w;
         s.specular = r5.w;
-        s.front = r0.w != 0u;
+        s.front = (r0.w & 1u) != 0u;
+        if ((fl & DF_GLTF_SPECULAR) != 0u) {
+            s.sg_f0 = vec4<f32>(unpack_gltf_f0(r0.w >> 1u), 2.0 + r5.w);
+            s.specular = specular_proxy(s.sg_f0.rgb);
+        }
     } else if (warm_surf) {
         // Warm deferred `hit_light` pixel: unpack pre-evaluated surface attributes, path throughput, split weights, and
         // warm cache radiance directly from `r0..r5` without re-fetching geometry/textures or re-probing the spatial hash.
@@ -824,6 +829,10 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
         s.metallic = rm.y;
         s.base = vec3<f32>(bxy, bzs.x);
         s.specular = bzs.y;
+        if ((fl & DF_GLTF_SPECULAR) != 0u) {
+            s.sg_f0 = vec4<f32>(unpack_gltf_f0(r5u.w), 2.0 + bzs.y);
+            s.specular = specular_proxy(s.sg_f0.rgb);
+        }
         s.coat = cc.x;
         s.coat_rough = cc.y;
         s.front = (fl >> 16u) != 0u;

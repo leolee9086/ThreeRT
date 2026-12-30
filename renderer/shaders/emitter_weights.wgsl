@@ -85,7 +85,9 @@ fn weigh(@builtin(global_invocation_id) id: vec3<u32>) {
         let info = tables[W.instances + r1.w * INSTANCE_VEC4 + 6u];
         let m = words[W.rows + (info.w + r3.x) * 4u] & ROW_MATERIAL;
         let emissive = bitcast<vec4<f32>>(tables[W.materials + m * MATERIAL_VEC4 + 1u]).rgb;
-        w = area * dot(emissive, vec3<f32>(0.2126, 0.7152, 0.0722)) * bitcast<f32>(tables[W.objects + info.y * W.stride].w);
+        // Same proposal as the CPU tree and CDF. Area (e.w) stays geometric.
+        let guide = select(1.0, bitcast<f32>(r3.w), r3.w != 0u);
+        w = area * guide * dot(emissive, vec3<f32>(0.2126, 0.7152, 0.0722)) * bitcast<f32>(tables[W.objects + info.y * W.stride].w);
         if ((W.flags & 1u) != 0u && (r2.w & EMITTER_MOVES) == 0u) { w *= light_lod(bitcast<vec3<f32>>(r0.xyz) + (e1 + e2) / 3.0); }
     }
     tables[W.entries + id.x] = vec4<u32>(e.x, 0u, bitcast<u32>(max(w, 0.0)), bitcast<u32>(area));

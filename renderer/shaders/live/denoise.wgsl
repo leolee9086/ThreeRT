@@ -230,7 +230,7 @@ fn chart_drop(dev: f32, spread: f32) -> f32 {
 
 // Three numbers in 0 .. 1 for sample q this frame, to round the chart's level at random.
 fn chart_dither(q: u32) -> vec3<f32> {
-    let k = film_index(q) * 2654435761u + L.size.z * 40503u;
+    let k = reconstruction_phase(q);
     return vec3<f32>(f32((k * 3u) >> 8u), f32((k * 5u + 0x9e3779b9u) >> 8u), f32((k * 7u + 0x3c6ef372u) >> 8u)) / 16777216.0;
 }
 
@@ -243,6 +243,7 @@ fn supported_irradiance(centre: vec2<i32>, z: f32, n: vec3<f32>, colour: vec3<f3
     if (variance <= 0.0625 * y * y) { return colour; }
     let size = vec2<i32>(L.isz.zw);
     var support = 0.0;
+    var neighbours = vec3<f32>(0.0);
     var taps = 0u;
     var aligned = 0u;
     for (var j = -1; j <= 1; j++) {
@@ -251,19 +252,28 @@ fn supported_irradiance(centre: vec2<i32>, z: f32, n: vec3<f32>, colour: vec3<f3
             if ((i == 0 && j == 0) || any(p < vec2<i32>(0)) || any(p >= size)) { continue; }
             if (!same_surface_n(p.x, p.y, z, n, z, 0.5)) { continue; }
             let h = diffuse_hist[last_half(u32(p.y * size.x + p.x))];
-            if (h.w < 4.0) { continue; }
+            if (h.w < select(4.0, 1.0, L.lt.z != 0u)) { continue; }
+            neighbours += h.rgb;
             if (same_surface_n(p.x, p.y, z, n, z, 0.95)) { aligned++; }
             support = max(support, lum(h.rgb));
             taps++;
         }
     }
-    // Six well-aligned neighbours give the spatial wavelet enough support (its normal
-    // weight is cos^32). On these areas prefer sharing energy to rank attenuation.
-    // Below three compatible neighbours no robust upper rank is available.
-    if (aligned >= 6u || taps < 3u || y <= support) { return colour; }
-    // Smoothly approach the neighbouring upper rank for an estimate dominated by a
-    // single sample. Repeated consistent observations recover the original colour.
+    // A coplanar neighbourhood does not certify an isolated path. One such
+    // sample can dominate the mean for many frames and then get spread over
+    // a whole wavelet footprint. Only restrict the *display* estimate; as
+    // independent hits accumulate their relative error falls and it recovers.
+    if (taps < 3u || y <= support) { return colour; }
     let error = sqrt(variance);
+    if (L.lt.z != 0u) {
+        // Leave ordinary fluctuations (including sparse emitter sampling)
+        // alone. Reject a tail only with evidence in both time and space.
+        if (support <= 0.0 || y <= 6.0 * support) { return colour; }
+        let isolated = smoothstep(6.0, 24.0, y / support);
+        let rare = smoothstep(0.82, 0.96, error / y);
+        return mix(colour, neighbours / f32(taps), isolated * rare);
+    }
+    if (aligned >= 6u) { return colour; }
     let outlier_weight = smoothstep(0.25, 0.65, error / y);
     let excess = y - support;
     let removed = min(error, excess) * outlier_weight;
@@ -380,7 +390,9 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Holding still the centre lands on one history pixel exactly, whose stored normal is another jittered
             // sample's: on normal-mapped stones and facade detail it often missed 0.8 and the history restarted
             // (Bistro's street and facades at 256 frames held 8-30). The centre fetch takes 0.5 (depth unchanged).
-            let centred = diffuse_hist[last_half(u32(jc.y * ps.x + jc.x))].w >= HIST_CENTRE;
+            // A fixed sensor samples its own pixel every frame. Mixing a rare
+            // path into adjacent histories also breaks its variance estimate.
+            let centred = (still && L.lt.z != 0u) || diffuse_hist[last_half(u32(jc.y * ps.x + jc.x))].w >= HIST_CENTRE;
             if (centred) { tc = tcc; }
             if (!still) { speed = length(tcc - grid); }
             // Static history weights depend on jitter alone, never the size of
@@ -553,10 +565,13 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Denoiser input; w = variance of the accumulated mean luminance (its noise estimate).
     let variance = max(mom.y - mom.x * mom.x, 0.0) / max(count, 1.0);
     var filtered = max(d, vec3<f32>(0.0));
-    if (near_tap >= 0 && t > 0.0 && count >= 4.0 && !anim) {
+    if (near_tap >= 0 && t > 0.0 && count >= select(4.0, 2.0, L.lt.z != 0u) && !anim) {
         filtered = supported_irradiance(around, prev_z, n, filtered, variance);
     }
-    fb[q] = vec4<f32>(filtered, variance);
+    // Do not pass an isolated path’s original variance to the range gate
+    // after replacing its radiance. The next iteration must see matching units.
+    let carried = select(variance, min(variance, lum(filtered) * lum(filtered)), L.lt.z != 0u);
+    fb[q] = vec4<f32>(filtered, carried);
 }
 
 // A traced sample's surface (`dtemporal` copies it to sb): normal, first-hit distance (0 = sky).
@@ -610,7 +625,11 @@ fn atrous_gated(gid: vec3<u32>, stage: u32, step: i32, max_noise: f32, max_count
         if (count < max_count || noisy) {
             let strength = L.misc2.x / sqrt(max(count, 1.0));
             if (strength >= 0.02) {
-                if (count < 4.0 || sqrt(max(c.w, 0.0)) > max_noise * max(li, 1e-4)) {
+                // A pixel that has only seen black rays so far also has zero
+                // measured variance. It needs local evidence, not a permanent
+                // early-out. Sky and animated shading keep their own rules.
+                let unresolved = L.lt.z != 0u && stage <= 1u && li <= 1.0e-8 && sb[i].w > 0.0;
+                if (unresolved || count < 4.0 || sqrt(max(c.w, 0.0)) > max_noise * max(li, 1e-4)) {
                     need = sb[i].w >= 0.0;
                 }
             }
@@ -647,8 +666,23 @@ fn atrous_gated(gid: vec3<u32>, stage: u32, step: i32, max_noise: f32, max_count
     let inv_z = 1.0 / (0.02 * g.w + 0.01);
     let inv_l = 1.0 / (4.0 * sd + 0.1 * lmean + 1e-4);
     let skip_lum = stage == 0u && count < 4.0;
+    // sb stores ray distance, not view depth. The screen differential of
+    // normalize(plane) projected onto the normal predicts how much distance
+    // varies along a tilted plane (floor, ceiling). Keep a separate depth guard.
+    let fixed = L.lt.z != 0u;
+    let screen = traced_centre(gid.xy);
+    let plane = film_plane(L.cur, screen);
+    let inv_len = inverseSqrt(dot(plane, plane));
+    let ray = plane * inv_len;
+    let facing = dot(g.xyz, ray);
+    let tangent = g.xyz - ray * facing;
+    let slope = vec2<f32>(dot(tangent, L.cur.right.xyz) * L.cur.fwd.w, -dot(tangent, L.cur.up.xyz))
+        * (2.0 * L.cur.pos.w * inv_len * f32(step)) / vec2<f32>(L.film.zw);
+    let inv_plane = 1.0 / max(g.w * (0.004 + 0.0006 * f32(step)), 0.0001);
     var sum = vec3<f32>(0.0);
     var wsum = 0.0;
+    var variance_sum = 0.0;
+    var sigma_sum = 0.0;
     for (var dy = -2; dy <= 2; dy++) {
         let qy = i32(gid.y) + dy * step;
         if (qy < 0 || qy >= i32(h)) { continue; }
@@ -662,15 +696,20 @@ fn atrous_gated(gid: vec3<u32>, stage: u32, step: i32, max_noise: f32, max_count
             let iq = tap.rgb;
             var wt = atrous_w1d(abs(dx)) * wy * pow32_pos(max(dot(g.xyz, gq.xyz), 0.0));
             if ((g.w == 0.0) != (gq.w == 0.0)) { wt = 0.0; }
-            wt *= exp(-abs(gq.w - g.w) * inv_z);
+            let depth_delta = gq.w - g.w;
+            let dz = abs(depth_delta) * inv_z;
+            let residual = abs(depth_delta * facing + gq.w * dot(slope, vec2<f32>(f32(dx), f32(dy))));
+            let distance = select(dz, residual * inv_plane + max(dz - 3.0, 0.0), fixed);
+            var range = 0.0;
             if (!skip_lum) {
-                // A noisy centre sees its quiet neighbours but not vice versa if the
-                // stop depends only on the centre. Account for uncertainty on both ends.
                 let edge = min(inv_l, inverseSqrt(max(16.0 * tap.w, 1.0e-12)));
-                wt *= exp(-abs(lum(iq) - li) * edge);
+                range = abs(lum(iq) - li) * edge;
             }
+            wt *= exp(-distance - range);
             sum += iq * wt;
             wsum += wt;
+            variance_sum += wt * wt * max(tap.w, 0.0);
+            sigma_sum += wt * sqrt(max(tap.w, 0.0));
         }
     }
     var outv = select(irr, sum / wsum, wsum > 1e-6);
@@ -681,8 +720,17 @@ fn atrous_gated(gid: vec3<u32>, stage: u32, step: i32, max_noise: f32, max_count
         let amount = smoothstep(0.05, 0.14, sqrt(max(c.w, 0.0)) / max(li, 1e-4));
         outv = mix(irr, outv, amount);
     }
-    let next_var = select(c.w, max(c.w, vmean), stage <= 1u);
-    write_stage(stage, i, vec4<f32>(outv, next_var * 0.5));
+    // Independent weighted estimates give sum(w² var)/sum(w)². Neighbouring
+    // kernels overlap, especially at large strides: retain a fraction of the
+    // fully correlated upper bound. Never report a gain for an isolated tap.
+    var next_var = select(c.w, max(c.w, vmean), stage <= 1u) * 0.5;
+    if (fixed && wsum > 1.0e-6) {
+        let corr = select(0.30, 0.60, stage >= 2u);
+        let pooled_var = mix(variance_sum, sigma_sum * sigma_sum, corr) / (wsum * wsum);
+        let amount = select(1.0, smoothstep(0.05, 0.14, sqrt(max(c.w, 0.0)) / max(li, 1e-4)), count >= max_count);
+        next_var = mix(c.w, pooled_var, amount);
+    }
+    write_stage(stage, i, vec4<f32>(outv, next_var));
 }
 
 // Keep the short-history budgets. For a mature estimate, scales 2 and 3 fade back in
@@ -1161,11 +1209,17 @@ fn spec_filter_traced(gid: vec3<u32>, step: i32, from_a: bool) {
         rough = select(dr.y, -1.0 - dr.y, dr.y < -0.5);
         if (SPEC_REACH * rough * rough >= f32(step)) {
             c = vec4<f32>(unpack2x16float(raw_v.x), unpack2x16float(raw_v.y));
-            let hit_d = refl_res[i].w;
-            let contact = select(1.0, clamp(hit_d / (hit_d + depth * max(rough * 2.5, 0.06)), 0.18, 1.0), hit_d > 0.0 && depth > 0.0);
-            let reach = SPEC_REACH * rough * rough * contact;
-            strength = (0.25 + smoothstep(0.08, 0.5, rough)) * contact / sqrt(max(c.w, 1.0)) * 4.0;
-            need = strength >= 0.02 && f32(step) <= reach;
+            // 固定视角下，当前帧一条射线的命中距离会让粗糙反射随机跳过
+            // 后续尺度，留下逐像素亮点。按材质决定尺度，按双侧方差保留细节。
+            if (L.lt.z != 0u && rough >= 0.24) {
+                need = true;
+            } else {
+                let hit_d = refl_res[i].w;
+                let contact = select(1.0, clamp(hit_d / (hit_d + depth * max(rough * 2.5, 0.06)), 0.18, 1.0), hit_d > 0.0 && depth > 0.0);
+                let reach = SPEC_REACH * rough * rough * contact;
+                strength = (0.25 + smoothstep(0.08, 0.5, rough)) * contact / sqrt(max(c.w, 1.0)) * 4.0;
+                need = strength >= 0.02 && f32(step) <= reach;
+            }
         }
     }
     /* @sg-begin
@@ -1190,46 +1244,78 @@ fn spec_filter_traced(gid: vec3<u32>, step: i32, from_a: bool) {
     let axis_x = vec2<f32>(-axis_y.y, axis_y.x);
     let aniso = select(1.0, mix(1.0, clamp(nov * 1.8 + 0.15, 0.28, 1.0), 1.0 - rough), n_len > 0.1);
     let src = select(1u, 0u, from_a);
-    var li = lum(c.rgb);
-    var nl = 1.0;
-    for (var k = 1; k < 9; k += 2) {
-        let qx = i32(gid.x) + (k % 3 - 1) * step;
-        let qy = i32(gid.y) + (k / 3 - 1) * step;
-        if (qx < 0 || qy < 0 || qx >= i32(w) || qy >= i32(h)) { continue; }
-        li += lum(spec_load(src, u32(qy) * w + u32(qx)).rgb);
-        nl += 1.0;
-    }
-    li /= nl;
+    // The old cross-shaped pilot allowed one bright sample to set the range
+    // weight of four unrelated pixels. Use the actual pair instead. At rest
+    // alpha stores squared SNR, not frame count; carry the uncertainty with
+    // the colour through the wavelet levels, never back into spec_hist.
+    let fixed = L.lt.z != 0u;
+    let li = lum(c.rgb);
+    let sigma = li * inverseSqrt(max(c.w, 1.0));
+    let cone = smoothstep(0.12, 0.32, rough);
+    let spread = select(1, 2, fixed && step == 1 && rough >= 0.24);
+    let plane = film_plane(L.cur, sp);
+    let centre_z = dot(gn, plane);
+    let pitch = 2.0 * L.cur.pos.w * vec2<f32>(L.cur.fwd.w, 1.0) / vec2<f32>(L.film.zw);
+    let slope = n_scr * pitch * vec2<f32>(L.size.xy) / vec2<f32>(L.isz.xy);
+    let tolerance = 1.0 / max(0.005 * depth, 1.0e-5);
     let inv_z = 1.0 / (0.02 * depth + 0.01);
-    let inv_l = 1.0 / (strength * 8.0 * (li + 1e-3));
     var sum = vec3<f32>(0.0);
     var wsum = 0.0;
-    for (var dy = -1; dy <= 1; dy++) {
+    var variance = 0.0;
+    var pooled = 0.0;
+    for (var dy = -spread; dy <= spread; dy++) {
         let qy = i32(gid.y) + dy * step;
         if (qy < 0 || qy >= i32(h)) { continue; }
-        let wy = select(0.25, 0.5, dy == 0);
-        for (var dx = -1; dx <= 1; dx++) {
+        let wy = select(select(0.25, 0.5, dy == 0), atrous_w1d(abs(dy)), spread == 2);
+        for (var dx = -spread; dx <= spread; dx++) {
             let qx = i32(gid.x) + dx * step;
             if (qx < 0 || qx >= i32(w)) { continue; }
             let q = u32(qy) * w + u32(qx);
             let raw_q = gbuffer[this_half(q)];
-            let sq = spec_load(src, q).rgb;
+            let tap = spec_load(src, q);
             let dr_q = unpack2x16float(raw_q.y);
             let dq = dr_q.x;
             let rq = select(dr_q.y, -1.0 - dr_q.y, dr_q.y < -0.5);
-            let ndot = max(dot(gn, oct_dec(raw_q.x)), 0.0);
+            // The plane residual is zero along a tilted floor. View depth is
+            // still a guard against nearly parallel rays crossing silhouettes.
+            let offset = vec2<f32>(f32(dx), f32(dy));
+            let plane_dist = abs((dq - depth) * centre_z + dq * dot(slope, offset) * f32(step));
+            let distance = select(abs(dq - depth) * inv_z, plane_dist * tolerance + max(abs(dq - depth) * inv_z - 3.0, 0.0), fixed);
+            let ndot = clamp(dot(gn, oct_dec(raw_q.x)), 0.0, 1.0);
             let nw = select(pow64_pos(ndot), pow8_pos(ndot), young);
-            let across = abs(dot(vec2<f32>(f32(dx), f32(dy)), axis_x)) / aniso;
-            var wt = select(0.25, 0.5, dx == 0) * wy * nw;
+            let normal = select(nw, mix(pow64_pos(ndot), pow8_pos(ndot), cone), fixed);
+            let across = abs(dot(offset, axis_x)) / aniso;
+            let wx = select(select(0.25, 0.5, dx == 0), atrous_w1d(abs(dx)), spread == 2);
+            var wt = wx * wy * normal;
             if ((depth == 0.0) != (dq == 0.0)) { wt = 0.0; }
-            wt *= exp(-max(across - 1.0, 0.0) * 1.2 - abs(dq - depth) * inv_z - abs(rq - rough) * 10.0 - abs(lum(sq) - li) * inv_l);
-            sum += sq * wt;
+            let lq = lum(tap.rgb);
+            let sq = lq * inverseSqrt(max(tap.w, 1.0));
+            let error = sqrt(sigma * sigma + sq * sq);
+            let delta = abs(lq - li);
+            // Do not suppress energy inside the noise band. Stable highlights
+            // separate again when repeated samples narrow the band.
+            let excess = max(delta - mix(0.25, 1.5, cone) * error, 0.0);
+            let range = select(delta / max(strength * 8.0 * (max(lq, li) + 1e-3), 1e-7),
+                               excess / max(2.0 * error + 0.05 * (lq + li), 1e-7), fixed);
+            wt *= exp(-max(across - 1.0, 0.0) * 1.2 - distance - abs(rq - rough) * 10.0 - range);
+            sum += tap.rgb * wt;
             wsum += wt;
+            variance += wt * wt * sq * sq;
+            pooled += wt * sq;
         }
     }
     var outv = select(c.rgb, sum / wsum, wsum > 1e-6);
     if (non_finite(outv)) { outv = c.rgb; }
-    spec_store(1u - src, i, vec4<f32>(outv, c.w));
+    // Independent taps give sum(w² var)/sum(w)²; overlapping histories are
+    // correlated. Retain part of the fully correlated bound at wider scales.
+    let corr = select(0.15, 0.5, step > 1);
+    let uncertainty = mix(variance, pooled * pooled, corr);
+    let weighted_y = lum(sum);
+    var confidence = c.w;
+    if (fixed && uncertainty > 0.0 && wsum > 1e-6) {
+        confidence = clamp(weighted_y * weighted_y / uncertainty, 1.0, max(1.0, L.misc.y));
+    }
+    spec_store(1u - src, i, vec4<f32>(outv, confidence));
 }
 
 @compute @workgroup_size(8, 8, 1) fn sfilt0(@builtin(global_invocation_id) gid: vec3<u32>) { spec_filter_traced(gid, 1, true); }

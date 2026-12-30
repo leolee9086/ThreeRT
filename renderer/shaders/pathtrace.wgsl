@@ -1484,6 +1484,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         let warm_surf = adapt_fin && later && e.w >= CACHE_WARM;
                         let part_or_front = select(hit.part, select(0u, 1u, s.front), warm_surf);
                         let fl = (min(depth, 63u) << 8u) | (part_or_front << 16u) | select(0u, DF_WARM_SURF, warm_surf)
+                            | select(0u, DF_GLTF_SPECULAR, s.sg_f0.w >= 2.0 && (!later || warm_surf))
                             | select(0u, DF_TRAIN, train) | select(0u, DF_OUT, later) | select(0u, DF_HIT_LIGHT, hit_light) | select(0u, DF_STRAIGHT, straight)
                             | select(0u, DF_MIRROR, mirror_path) | select(0u, DF_RESOLVE, resolve_on() && !through0 && !glass0) | select(0u, DF_REFL_RAY, refl_pdf > 0.0)
                             | select(0u, DF_JRESOLVE, jspec_on() && !through0 && !glass0 && !coat0 && rough0 < 0.55);
@@ -1501,7 +1502,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                                 bitcast<u32>(dir_pack(s.ng)),
                                 pack2x16float(vec2<f32>(s.roughness, s.metallic)),
                                 pack2x16float(bs_cl.xy),
-                                pack2x16float(vec2<f32>(bs_cl.z, s.specular))
+                                pack2x16float(vec2<f32>(bs_cl.z, select(s.specular, s.sg_f0.w - 2.0, (fl & DF_GLTF_SPECULAR) != 0u)))
                             );
                             deferred.recs[at + 4u] = vec4<u32>(
                                 pack2x16float(vec2<f32>(s.coat, max(s.coat_rough, 0.02))),
@@ -1513,17 +1514,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                                 pack2x16float(th_cl.xy),
                                 pack2x16float(vec2<f32>(th_cl.z, rw_cl.x)),
                                 pack2x16float(rw_cl.yz),
-                                0u
+                                select(0u, pack_gltf_f0(s.sg_f0.rgb), (fl & DF_GLTF_SPECULAR) != 0u)
                             );
                         } else {
-                            deferred.recs[at] = vec4<u32>(pix, fl, lt, select(select(0u, 1u, s.front), hit.tri, later));
+                            // 仅训练记录不需要三角形编号：把正反面保留在最低位，其余位存镜面 RGB。
+                            var front_rgb = select(0u, 1u, s.front);
+                            if ((fl & DF_GLTF_SPECULAR) != 0u) { front_rgb |= pack_gltf_f0(s.sg_f0.rgb) << 1u; }
+                            deferred.recs[at] = vec4<u32>(pix, fl, lt, select(front_rgb, hit.tri, later));
                             deferred.recs[at + 1u] = select(
                                 bitcast<vec4<u32>>(vec4<f32>(s.n, s.roughness)),
                                 vec4<u32>(hit.inst, bitcast<u32>(hit.u), bitcast<u32>(hit.v), bitcast<u32>(k_spec.x)),
                                 vec4<bool>(later)
                             );
                             deferred.recs[at + 4u] = bitcast<vec4<u32>>(select(vec4<f32>(s.ng, s.metallic), vec4<f32>(thr, k_spec.y), vec4<bool>(later)));
-                            deferred.recs[at + 5u] = bitcast<vec4<u32>>(select(vec4<f32>(s.base, s.specular), vec4<f32>(refl_w, k_spec.z), vec4<bool>(later)));
+                            let spec_or_weight = select(s.specular, s.sg_f0.w - 2.0, (fl & DF_GLTF_SPECULAR) != 0u);
+                            deferred.recs[at + 5u] = bitcast<vec4<u32>>(select(vec4<f32>(s.base, spec_or_weight), vec4<f32>(refl_w, k_spec.z), vec4<bool>(later)));
                         }
                     }
                 }
