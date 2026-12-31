@@ -80,65 +80,39 @@ impl PipelineTier {
     }
 }
 
-/// 场景无关管线集。只依赖设备能力，场景和输出尺寸在绘制时传入。
-#[derive(Clone)]
+/// 光纬只有一套完整光追管线。场景随时可编辑，不能根据猜测或统计的特性选择、
+/// 裁剪或预热变体。所有性能和画质改进必须在这个前提下成立。
+/// 每个阶段只有一个入口，所有场景共享同一个不可变集合；场景数据不进入构造参数。
 pub(crate) struct SceneIndependentPipelines {
     skin: wgpu::ComputePipeline,
     pub(crate) post: std::sync::Arc<crate::live::Passes>,
     pub(crate) main: wgpu::ComputePipeline,
-    surface: wgpu::ComputePipeline,
-    basic: wgpu::ComputePipeline,
     pub(crate) passes: std::collections::HashMap<&'static str, wgpu::ComputePipeline>,
 }
 
-// 常规三角面仍可有玻璃、遮罩、清漆、镜面、IES、实例、顶点色和自发光。
-// 按能力上界编译一次，不为每个场景/材质组合编译；未知能力默认走完整版。
-const SURFACE_VIEW: u32 = F_MASKED | F_COVERAGE | F_TEX | F_GLASS | F_COAT | F_MIRROR | F_INST
-    | F_TINT | F_UNLIT | F_BACKGROUND | F_VCOLOR | F_LISTS | F_IGLASS | F_DEFORM;
-// 标准 PBR 仍支持遮罩、透射、实例与环境背景；有附加材质或灯光特性时提升到上一级。
-const BASIC_VIEW: u32 = F_MASKED | F_TEX | F_GLASS | F_INST | F_BACKGROUND;
-
-impl SceneIndependentPipelines {
-    pub(crate) fn paths(&self, features: u32) -> &wgpu::ComputePipeline {
-        if features & !BASIC_VIEW == 0 { &self.basic }
-        else if features & !SURFACE_VIEW == 0 { &self.surface }
-        else { &self.main }
-    }
-
-    pub(crate) fn pass(&self, features: u32, name: &str) -> &wgpu::ComputePipeline {
-        let entry = if name == "finish" && features & !BASIC_VIEW == 0 { "basic_finish" } else { name };
-        &self.passes[entry]
-    }
-}
 impl Gpu {
-    pub(crate) fn scene_independent(&self) -> Option<&SceneIndependentPipelines> { self.scene_independent.as_ref() }
+    /// 光纬建场前校验设备实际拥有完整管线，而非仅支持硬件光追。
+    pub fn has_scene_independent_pipelines(&self) -> bool { self.scene_independent.is_some() }
+
+    pub(crate) fn scene_independent(&self) -> Option<&SceneIndependentPipelines> { self.scene_independent.as_deref() }
     /// 构造期间准备一次，窗口和无头任务共用相同的入口集。
     fn prepare_scene_independent(&mut self) -> Result<()> {
         if !self.hwrt { return Err(anyhow!("场景无关管线集需要硬件光线查询")); }
         let v = KernelVariant { runtime_view: true, native_tier: self.is_native_tier(), subgroups: self.subgroups,
             merged: self.merged, whole_tables: self.whole_tables, guard: loop_guard_of(false),
-            ..KernelVariant::new(true, self.switches, F_INTERIOR) };
+            ..KernelVariant::new(true, self.switches, 0) };
+        // 同一着色模块、同一入口名；只允许设备布局决定阶段。无材质掩码、别名或备用入口。
         let module = compiler::builtin_module(&self.device, &self.source, &v, "scene-independent");
-        // 内部介质栈和额外 ray query 即便运行时未命中也会占用寄存器。
-        let surface_module = compiler::builtin_module(&self.device, &self.source, &KernelVariant { features: 0, ..v }, "surface-view");
-        let mut entries = vec!["main", "surface", "basic"];
-        if !self.merged { entries.extend(["finish", "basic_finish"]); }
-        entries.extend(["media_train", "direct", "guides", "surface_guides", "first_hit", "media_composite", "cache_resolve"]);
+        let mut entries = vec!["main", "media_train", "direct", "guides", "surface_guides", "first_hit", "media_composite", "cache_resolve"];
+        if !self.merged { entries.push("finish"); }
         if self.is_native_tier() { entries.extend(["direct_temporal", "indirect_temporal", "indirect_spatial"]); }
         let cache = self.cache();
         let make = |entry: &'static str| {
             let t = Instant::now();
-            let (shader, function, mask) = match entry {
-                "basic" => (&surface_module, "main", BASIC_VIEW),
-                "surface" => (&surface_module, "main", SURFACE_VIEW),
-                "basic_finish" => (&surface_module, "finish", BASIC_VIEW),
-                _ => (&module, entry, u32::MAX),
-            };
-            let constants = [("LIVE", 1.0), ("FEAT", mask as f64)];
             let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry), layout: Some(&self.pipeline_layout),
-                module: shader, entry_point: Some(function),
-                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() }, cache,
+                module: &module, entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &[("LIVE", 1.0)], ..Default::default() }, cache,
             });
             if std::env::var_os("THREERT_GPU_TIMING").is_some() { eprintln!("scene_independent_pipeline={entry} create_us={}", t.elapsed().as_micros()); }
             (entry, pipeline)
@@ -148,20 +122,18 @@ impl Gpu {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
         let mut passes: std::collections::HashMap<_, _> = pool.install(|| entries.into_iter().par_bridge().map(make).collect());
         let main = passes.remove("main").expect("scene-independent main");
-        let surface = passes.remove("surface").expect("scene-independent surface");
-        let basic = passes.remove("basic").expect("scene-independent basic");
         // 发光面与蒙皮可在任何编辑中出现；不能等第一个使用者触发编译。
         self.emitter_fill_pipeline();
         self.weigh_pipelines();
         let skin = self.create_skin_pipeline();
         // 后处理布局只依赖设备能力，不等首个场景，也不在视口重建时重新编译。
         let post = std::sync::Arc::new(crate::live::Passes::new(self));
-        self.scene_independent = Some(SceneIndependentPipelines { main, surface, basic, passes, skin, post });
+        self.scene_independent = Some(std::sync::Arc::new(SceneIndependentPipelines { main, passes, skin, post }));
         Ok(())
     }
 }
 pub struct Gpu {
-    scene_independent: Option<SceneIndependentPipelines>,
+    scene_independent: Option<std::sync::Arc<SceneIndependentPipelines>>,
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     /// GPU timestamp queries are available (used for adaptive samples per frame in the viewer).
@@ -740,7 +712,8 @@ pub const A_PATH_REG: u32 = 64;
 pub const A_LIVE: u32 = 127;
 pub const A_DEFAULT: u32 = A_LIVE & !A_GLASS_SHADOWS;
 
-// Kernel features (`override FEAT` in pathtrace.wgsl).
+// 光纬：以下各位是 P.execution.x 的运行时数据，禁止据此编译、裁剪或选择管线。
+// 下文提到的编译期 FEAT 和功能裁剪仅限其他 ThreeRT 宿主。
 pub const F_MASKED: u32 = 1;
 pub const F_COVERAGE: u32 = 1 << 23;
 /// A particle system's mesh among the instances (`scene::INST_PARTICLES`): a hit on one has its particle's object.
@@ -821,9 +794,11 @@ pub const F_UNITS: u32 = 1 << 26;
 /// The sky's aerial perspective (SkyAtmosphere `aerialPerspective`; pathtrace.wgsl `aerial_tr`) on every path segment
 /// that ends on a surface: compiled out where no scene has it.
 pub const F_AERIAL: u32 = 1 << 24;
-/// Features a scene needs; `THREERT_FEATURES` (bit mask) restricts them for profiling.
-pub fn features(scene: &Scene) -> u32 {
-    features_of(&scene.materials, scene.environment.features(), !scene.textures.is_empty(), !scene.shaders.is_empty(), instance_features(scene))
+/// The generic host may override feature bits for profiling. Never apply those masks to a Rayweft frame.
+pub fn features(scene: &Scene) -> u32 { profiling_features(runtime_features(scene)) }
+
+fn runtime_features(scene: &Scene) -> u32 {
+    runtime_features_of(&scene.materials, scene.environment.features(), !scene.textures.is_empty(), !scene.shaders.is_empty(), instance_features(scene))
 }
 
 impl Params {
@@ -879,30 +854,33 @@ pub fn mirror_possible(m: &crate::scene::GpuMaterial) -> bool {
     m.params[1] < 0.025 && m.params[0] >= 1.0 && m.layer[0] <= 0.0
 }
 
+/// 一份材质的运行时标志。建场和直接编辑用同一规则，不作为光纬的管线键。
+pub(crate) fn material_features(m: &crate::scene::GpuMaterial) -> u32 {
+    let mut f = 0;
+    if m.tex1[2] & crate::scene::MAT_INTERIOR != 0 { f |= F_INTERIOR; }
+    if m.uv2[3] < 0.0 { f |= F_COVERAGE; }
+    if m.layer[0] > 0.0 { f |= F_GLASS; }
+    if m.layer[2] > 0.0 { f |= F_COAT; }
+    if m.tex1[2] & crate::scene::MAT_UNLIT != 0 { f |= F_UNLIT; }
+    if mirror_possible(m) { f |= F_MIRROR; }
+    f
+}
+
 /// `features` from the parts parameter edits change (the materials; `environment`: `environment_features`), and the
 /// scene's structure (`instances`: `instance_features`).
 pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures: bool, functions: bool, instances: u32) -> u32 {
-    let mut f = instances | environment;
-    if ms.iter().any(|m| m.tex1[2] & crate::scene::MAT_INTERIOR != 0) { f |= F_INTERIOR; }
-    if ms.iter().any(|m| m.uv2[3] < 0.0) { f |= F_COVERAGE; }
-    if textures {
-        f |= F_TEX;
-    }
-    if functions {
-        f |= F_FUNC;
-    }
-    if ms.iter().any(|m| m.layer[0] > 0.0) {
-        f |= F_GLASS;
-    }
-    if ms.iter().any(|m| m.layer[2] > 0.0) {
-        f |= F_COAT;
-    }
-    if ms.iter().any(|m| (m.tex1[2] & crate::scene::MAT_UNLIT) != 0) {
-        f |= F_UNLIT;
-    }
-    if ms.iter().any(mirror_possible) {
-        f |= F_MIRROR;
-    }
+    profiling_features(runtime_features_of(ms, environment, textures, functions, instances))
+}
+
+/// 光纬建场和编辑只读取真实数据；通用宿主的调试掩码不能改变光纬的画面或首击缓冲。
+pub(crate) fn runtime_features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures: bool, functions: bool, instances: u32) -> u32 {
+    let mut f = ms.iter().fold(instances | environment, |bits, m| bits | material_features(m));
+    if textures { f |= F_TEX; }
+    if functions { f |= F_FUNC; }
+    f
+}
+
+fn profiling_features(mut f: u32) -> u32 {
     if let Some(mask) = std::env::var("THREERT_FEATURES").ok().and_then(|v| v.parse::<u32>().ok()) {
         f &= mask | F_INST | F_PROC | F_TINT; // not optional: they say what the instances' records / the object table hold
     }
@@ -1308,8 +1286,12 @@ impl Gpu {
         self.approx = approx.unwrap_or(self.approx_default) & A_LIVE;
     }
 
-    /// The path-tracing kernel specialised for a scene (feature mask + material functions), compiled on first use.
+    /// 光纬只取设备创建时的唯一主入口。其余宿主才允许使用场景着色器编译器。
     pub fn pipeline(&self, k: &Kernel, live: bool) -> wgpu::ComputePipeline {
+        if let Some(set) = self.scene_independent() {
+            assert!(live, "光纬出图必须使用与视口一致的 LiveCore");
+            return set.main.clone();
+        }
         let (p, made) = self.maker().pipeline(k, live, self.cache());
         if made {
             self.save_pipeline_cache();
@@ -1327,6 +1309,7 @@ impl Gpu {
     /// `finish` (the pixels a sample's trace left), `media_train` (the volume voxels) or `media_composite` (camera
     /// rays through media, after the trace).
     pub fn kernel_pass(&self, k: &Kernel, entry: &'static str) -> wgpu::ComputePipeline {
+        if let Some(set) = self.scene_independent() { return set.passes[entry].clone(); }
         let (p, made) = self.maker().pass(k, entry, self.cache());
         if made {
             self.save_pipeline_cache();
@@ -1345,6 +1328,7 @@ impl Gpu {
 
     /// What makes this device's kernel modules and pipelines, for whichever thread makes them.
     fn maker(&self) -> KernelMaker {
+        assert!(self.scene_independent.is_none(), "光纬设备不得按场景编译或预热光追管线");
         KernelMaker {
             device: self.device.clone(),
             source: self.source.clone(),
@@ -1362,6 +1346,9 @@ impl Gpu {
     /// Whether what a live frame asks of kernel `k` is made: its `main`, the passes named, and the translucency
     /// pass's pipelines if `translucent`.
     pub fn kernel_ready(&self, k: &Kernel, passes: &[&'static str], translucent: bool) -> bool {
+        if let Some(set) = self.scene_independent() {
+            return !translucent && passes.iter().all(|entry| set.passes.contains_key(entry));
+        }
         self.pipelines.lock().unwrap().get(&(k.features, k.hash, true, k.approx_of(true))).is_some_and(|p| p.get().is_some())
             && passes.iter().all(|e| self.kernel_passes.lock().unwrap().get(&(k.features, k.hash, *e, k.approx)).is_some_and(|p| p.get().is_some()))
             && (!translucent || self.tl_pipelines.lock().unwrap().contains_key(&(k.features, k.hash, true, k.approx_of(true))))
@@ -1369,7 +1356,8 @@ impl Gpu {
 
     /// 场景准备完毕后生成一次，预备、上传和绘制共享此描述，不猜测材质特性。
     pub(crate) fn scene_kernel(&self, scene: &Scene) -> Kernel {
-        Kernel { approx: self.approx, ..Kernel::new(scene) }
+        let features = if self.has_scene_independent_pipelines() { runtime_features(scene) } else { features(scene) };
+        Kernel { approx: self.approx, ..Kernel::with_features(scene, features) }
     }
 
     pub(crate) fn viewport_passes(&self, k: &Kernel, guides: bool, out_guides: bool) -> Vec<&'static str> {
@@ -1387,6 +1375,7 @@ impl Gpu {
     /// one when it is ready. Nothing if it is ready, or being made.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn warm_kernel(&self, k: &Kernel, passes: &[&'static str], translucent: bool) {
+        if self.scene_independent.is_some() { return; }
         if self.kernel_ready(k, passes, translucent) || !self.warming.lock().unwrap().insert((k.features, k.hash, k.approx)) {
             return;
         }
@@ -2054,6 +2043,7 @@ impl Gpu {
     /// Render `spp` samples. `base` holds everything except the per-dispatch sample index.
     #[allow(clippy::too_many_arguments)]
     pub fn render(&self, scene: &Scene, nodes: &[u8], emitters: &[[f32; 4]], emitter_tris: &[crate::GpuEmitterTri], emitter_runs: &crate::EmitterRuns, light_tree: &[[f32; 4]], env: &EnvMap, env_cdf: &[f32], energy: &[[f32; 4]], base: Params, spp: u32, timings: &mut Vec<(String, f64)>) -> Result<Frame> {
+        anyhow::ensure!(self.scene_independent.is_none(), "统一管线设备请使用 LiveCore 出图；此接口仅供 ThreeRT 独立离线宿主使用");
         let d = &self.device;
         let (w, h) = (scene.width, scene.height);
         let up = self.upload(scene, &self.accum_buffer(w, h), nodes, emitters, emitter_tris, emitter_runs, light_tree, env, env_cdf, energy, timings)?;

@@ -3,7 +3,7 @@
 // with GGX multiple-scattering energy compensation and diffuse energy preservation.
 // Material / atmosphere extensions: texture pages with ray-cone LOD, alpha cutout, world mapping,
 // wetness / puddles / ripples / grime, procedural facade windows, emissive animation, RIS many-light sampling, height
-// fog with volumetric single scattering. Each is compiled out when the scene does not use it (FEAT).
+// fog with volumetric single scattering. Rayweft uses one complete runtime_view kernel for every editable scene.
 //
 // The kernel is this file and records.wgsl, sample.wgsl, trace_units.wgsl, trace_hw.wgsl and translucent.wgsl after it (gpu.rs `KERNEL_FILES`),
 // compiled for a device and a scene by WESL's conditional translation (`@if`, gpu.rs `kernel_wgsl`): a declaration
@@ -12,8 +12,8 @@
 //   strict, cutout_lite, cutout_lite2, last_direct, last_sun, light_pick
 //                         a device's switches (gpu.rs `KernelSwitches`: what a GPU the kernel as written is wrong or
 //                         too slow on needs)
-//   units                 software traversal's second level (gpu.rs `F_UNITS`); a scene's other features are bits
-//                         of `FEAT`, a pipeline-overridable constant
+//   units                 software traversal's second level (gpu.rs `F_UNITS`), outside runtime_view
+//   runtime_view          no feature overrides: shared viewport/film pipelines read the current frame parameters
 //   merged                the merged binding layout (merged.rs: at most eight storage buffers a stage, a browser's)
 //   native_tier           hardware traversal with native per-stage storage headroom (gpu.rs `PipelineTier::Native`)
 //   subgroups             subgroup intrinsics enabled on this device (`wgpu::Features::SUBGROUP`)
@@ -77,7 +77,7 @@ override LIVE: bool = false;
 // The live renderer's approximations (gpu::A_*; docs/RUNTIME.md "How live differs from offline"): what a live path
 // leaves out or takes a cheaper way to stay in its frame, each a bit, each with the bias and the cost it was measured
 // at. Offline has none; live defaults to A_DEFAULT unless explicitly overridden (THREERT_APPROX).
-override APPROX: u32 = 0u;
+@if(!runtime_view) override APPROX: u32 = 0u;
 const A_GLASS_SHADOWS: u32 = 1u;   // shadow rays to the analytic lights and the sky pass glass in full, untinted (`shadow_tr`)
 const A_MEDIA_SHADOWS: u32 = 2u;   // of the media only the homogeneous ones dim shadow rays (`media_shadows`)
 const A_CUTOUT_PATHS: u32 = 4u;    // cutouts are opaque to rays past a camera hit's own, off mirror paths (`cutouts_opaque`)
@@ -94,8 +94,8 @@ fn approx(a: u32) -> bool {
 fn fast_bounce_on() -> bool { return LIVE && (P.procs.x & 4u) != 0u; }
 fn adaptive_indirect_on() -> bool { return LIVE && (P.procs.x & 8u) != 0u; }
 const CUTOUT_DEEP: u32 = 8u;
-// Features the scene uses (gpu::F_*): the rest is compiled out, so plain scenes pay nothing for them.
-override FEAT: u32 = 0xffffffffu;
+// Only the separate, non-view host has compile-time scene features.
+@if(!runtime_view) override FEAT: u32 = 0xffffffffu;
 const F_MASKED: u32 = 1u;
 const F_COVERAGE: u32 = 8388608u;
 const F_PART: u32 = 1024u; // a particle system's mesh among the instances: a hit's object is its particle's (`tri_data`)
@@ -121,7 +121,8 @@ const F_IFUNC: u32 = 268435456u; // a material function on an instanced mesh: `m
 const F_DEFORM: u32 = 1073741824u; // a mesh that deforms among the instances: its previous vertices by its record (the first hit's motion)
 const F_IGLASS: u32 = 536870912u; // glass among an instance's other sections: a shadow ray steps through it by its row (trace_hw.wgsl), a unit's walk skips it
 const F_LISTS: u32 = 134217728u; // light tiles (`lt_list_start`): a scene whose shadow-casting local lights are resampled
-@if(runtime_view) fn has(f: u32) -> bool { return (P.execution.x & (FEAT & f)) != 0u; }
+// 光纬的场景特性是本帧数据，不能再与编译期白名单相交。
+@if(runtime_view) fn has(f: u32) -> bool { return (P.execution.x & f) != 0u; }
 @if(!runtime_view) fn has(f: u32) -> bool { return (FEAT & f) != 0u; }
 
 struct Params {

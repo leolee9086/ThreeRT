@@ -44,7 +44,7 @@ pub struct KernelVariant {
     pub native_tier: bool,
     pub subgroups: bool,
     pub switches: KernelSwitches,
-    /// The scene's features: `F_SOURCE`'s are flags.
+    /// 仅通用宿主的按需编译使用。光纬 runtime_view 不接受场景源代码开关。
     pub features: u32,
     /// The merged layout (merged.rs).
     pub merged: bool,
@@ -75,8 +75,9 @@ impl KernelVariant {
             ("last_direct", k.last_direct),
             ("last_sun", k.last_sun),
             ("light_pick", k.light_pick),
-            ("units", f(F_UNITS)),
-            ("solid_interior", f(F_INTERIOR)),
+            // 光纬在同一套硬件光追管线中始终包含实体内部介质；不能按当前场景裁掉。
+            ("units", !self.runtime_view && f(F_UNITS)),
+            ("solid_interior", self.runtime_view || f(F_INTERIOR)),
             ("merged", self.merged),
             ("whole_tables", self.whole_tables),
             ("guard", self.guard.is_some()),
@@ -301,7 +302,7 @@ pub enum PipelineMode {
     /// ThreeRT 通用宿主，准备基础着色模块，允许场景函数特化。
     #[default]
     SceneSpecialized,
-    /// 场景无关管线集，所有光追入口按设备特性一次准备，材质标志由运行时参数提供。
+    /// 光纬的唯一光追模式。仅按设备能力一次准备完整入口，编辑只更新运行时参数。
     SceneIndependent,
     /// 纯光栅或其他宿主计算任务，跳过光追着色模块预热。
     OnDemand,
@@ -946,7 +947,9 @@ impl Kernel {
         Kernel { functions, hash: h.finish(), ..self.clone() }
     }
 
-    pub fn new(scene: &Scene) -> Kernel {
+    pub fn new(scene: &Scene) -> Kernel { Self::with_features(scene, features(scene)) }
+
+    pub(super) fn with_features(scene: &Scene, features: u32) -> Kernel {
         // (The translucency pass's functions: those of its particles' materials.)
         let used: std::collections::BTreeSet<i32> = scene.translucent_mats().iter().filter_map(|&m| scene.materials.get(m as usize)).map(|m| m.tex1[3] - 1).filter(|&f| f >= 0).collect();
         let functions = Kernel::material_functions(&scene.shaders, &used);
@@ -972,7 +975,7 @@ impl Kernel {
         }
         // (Functions from a package built before the kernel was WESL, as WESL reads them: `legacy_wgsl`.)
         let (functions, volume_functions, geometry_functions) = (legacy_wgsl(functions), legacy_wgsl(volume_functions), legacy_wgsl(geometry_functions));
-        Self::from_sources(features(scene), functions, volume_functions, geometry_functions, A_DEFAULT)
+        Self::from_sources(features, functions, volume_functions, geometry_functions, A_DEFAULT)
     }
 
     pub(super) fn from_sources(features: u32, functions: String, volume_functions: String, geometry_functions: String, approx: u32) -> Self {

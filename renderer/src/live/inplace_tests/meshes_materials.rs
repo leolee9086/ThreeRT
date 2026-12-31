@@ -11,21 +11,18 @@ fn scene_independent_tile_projection() {
     live.path_film = true;
     for origin in [[384, 128], [320, 96]] {
         live.begin_film_window(origin, [512, 256]).unwrap();
-        let half_index = 1 - live.frame % 2;
-        live.render(1, |_, _| {});
-        let gb = live.targets.buf("gbuffer");
-        let pixel = half_index * 128 * 128 + (192 - origin[1]) * 128 + (432 - origin[0]);
-        let d = &live.g.device;
-        let to = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 8, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let mut e = d.create_command_encoder(&Default::default());
-        e.copy_buffer_to_buffer(&gb.buffer, gb.offset + u64::from(pixel) * 8, &to, 0, 8);
-        live.g.queue.submit([e.finish()]);
-        to.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let bytes = to.slice(..).get_mapped_range().unwrap();
-        let z = half::f16::from_le_bytes([bytes[4], bytes[5]]).to_f32();
-        eprintln!("tile={origin:?} depth={z}");
-        assert!((z - 5.).abs() < 0.02, "tile={origin:?} depth={z}");
+        // 每个工作窗独立重启采样序列。与 L.state.x 一致，读刚写入的半区，
+        // 不能用跨窗口累加的全局帧号。奇数帧后换窗，同时检查两半的轮换。
+        for done in 1..=3 {
+            live.render(1, |_, _| {});
+            assert_eq!(live.frame.wrapping_sub(live.film_epoch), done);
+            let gb = live.targets.buf("gbuffer");
+            let pixel = (done & 1) * 128 * 128 + (192 - origin[1]) * 128 + (432 - origin[0]);
+            let bytes = read_back::<u8>(&live, &gb.buffer, gb.offset + u64::from(pixel) * 8, 8);
+            let z = half::f16::from_le_bytes([bytes[4], bytes[5]]).to_f32();
+            eprintln!("tile={origin:?} sample={done} depth={z}");
+            assert!((z - 5.).abs() < 0.02, "tile={origin:?} sample={done} depth={z}");
+        }
     }
 }
 
@@ -1304,6 +1301,68 @@ fn interior_sequence(edit: bool) -> (Vec<u8>, Vec<u8>) {
         last = img;
     }
     (short, last)
+}
+
+// 从光纬实际使用的两个直接编辑入口连续跨过镜面阈值。无需世界提交，下一帧就要生效。
+#[test]
+#[ignore = "requires native hardware ray queries"]
+fn scene_independent_surface_edits_follow_live_data() {
+    let g = gpu::Gpu::new_with(gpu::GpuOptions { pipelines: gpu::PipelineMode::SceneIndependent, ..gpu::GpuOptions::from_env() }).unwrap();
+    let owner = g.for_scene();
+    let fixed = owner.scene_independent().unwrap();
+    let mut w = screen_world();
+    let mut live = LiveCore::new(g, &w, Path::new("."), &crate::default_presets_dir(), 96, 54).unwrap();
+    w.take_changes();
+    let check = |core: &mut LiveCore, bits: u32| {
+        let kernel = &core.sc.up.kernel;
+        assert_eq!(kernel.features, core.kernel_features(), "实时材质与重新汇总不同");
+        assert_eq!(kernel.features & (gpu::F_MIRROR | gpu::F_COAT | gpu::F_COVERAGE), bits);
+        assert_eq!(core.g.pipeline(kernel, true), fixed.main);
+        if let Some(finish) = fixed.passes.get("finish") {
+            assert_eq!(&core.g.kernel_pass(kernel, "finish"), finish);
+        }
+        let img = picture(core, 3);
+        assert!(std::ptr::eq(core.g.scene_independent().unwrap(), fixed));
+        assert!(core.kernel.is_none() && core.g.kernel_passes_made().is_empty());
+        assert!(core.targets.kernel.first.size >= 96 * 54 * core.first_bytes());
+        img
+    };
+    let id = SurfaceId::World(66);
+    let mut state = live.surface_state(&id).unwrap();
+    let mut next = state.source.clone();
+    let initial = check(&mut live, 0);
+    next.params[0] = 1.0;
+    next.params[1] = 0.025;
+    live.set_coating(&w, &mut state, &next).unwrap();
+    check(&mut live, 0);
+    next.params[1] = 0.01;
+    live.set_coating(&w, &mut state, &next).unwrap();
+    let mirror = check(&mut live, gpu::F_MIRROR);
+    assert!(apart(&initial, &mirror) > 0.5);
+    next.params[0] = 0.9;
+    live.set_coating(&w, &mut state, &next).unwrap();
+    check(&mut live, 0);
+    next.layer[2] = 0.5;
+    live.set_coating(&w, &mut state, &next).unwrap();
+    check(&mut live, gpu::F_COAT);
+    next.layer[2] = 0.;
+    next.cutoff = -1.;
+    live.set_coating(&w, &mut state, &next).unwrap();
+    check(&mut live, gpu::F_COVERAGE);
+    assert_ne!(live.sc.up.kernel.features & gpu::F_MASKED, 0);
+    let original = state.source.clone();
+    live.set_coating(&w, &mut state, &original).unwrap();
+    check(&mut live, 0);
+    let edit = |n, roughness| (SurfaceId::World(n), SurfaceFactors { color: [0.9; 3], metallic: 1., roughness });
+    live.edit_surfaces(&[edit(66, 0.), edit(1, 0.)]).unwrap();
+    check(&mut live, gpu::F_MIRROR);
+    live.edit_surfaces(&[edit(66, 0.5)]).unwrap();
+    check(&mut live, gpu::F_MIRROR);
+    live.edit_surfaces(&[edit(1, 0.025)]).unwrap();
+    check(&mut live, 0);
+    // 整批校验应早于首次写入。第二项无效时，第一项及其镜面位都不能生效。
+    assert!(live.edit_surfaces(&[edit(66, 0.), edit(1, f32::NAN)]).is_err());
+    check(&mut live, 0);
 }
 
 // 将同一受光场景用于场景无关管线集验收。不能跳过设备初始化错误或用缓存命中代替句柄身份。

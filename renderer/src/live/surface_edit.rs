@@ -156,8 +156,8 @@ impl LiveCore {
                 m.tex1[2] &= !bit
             }
         }
-        let reclass = (old.layer[0] > 0.) != (m.layer[0] > 0.)
-            || (old.uv2[3] > 0.) != (m.uv2[3] > 0.)
+        // 与建场共用同一分类，包括负阈值表示的连续覆盖率。
+        let reclass = scene::mesh_class(&old) != scene::mesh_class(&m)
             || scene::material_empty(&old) != scene::material_empty(&m);
         if !self.sc.tables.can_emit(i as u32, &m) {
             self.release_coating(&allocated);
@@ -202,7 +202,8 @@ impl LiveCore {
             }
             self.weights_dirty = true;
         }
-        if reclass || (old.layer[2] > 0.) != (m.layer[2] > 0.) || old.tex1[2] != m.tex1[2] {
+        // 金属度、粗糙度跨过镜面阈值也会改变首击缓冲布局。只刷新数据，不更换管线。
+        if reclass || gpu::material_features(&old) != gpu::material_features(&m) {
             self.sc.up.kernel.features = self.kernel_features();
         }
         let gone: Vec<_> = state
@@ -268,11 +269,14 @@ impl LiveCore {
                 self.surface_index(id).context("material no longer loaded")
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut features_changed = false;
         for (i, (_, f)) in slots.into_iter().zip(edits) {
             let m = &mut self.sc.tables.materials[i];
+            let before = gpu::material_features(m);
             m.base_color[..3].copy_from_slice(&f.color);
             m.params[0] = f.metallic;
             m.params[1] = f.roughness;
+            features_changed |= before != gpu::material_features(m);
             let bytes = bytemuck::bytes_of(m);
             self.sc.up.heap.write(
                 &self.g.queue,
@@ -280,6 +284,10 @@ impl LiveCore {
                 (i * bytes.len()) as u64,
                 bytes,
             );
+        }
+        // 批量更新后只汇总一次，关闭最后一块镜面和保留其他镜面都由最终材质表决定。
+        if features_changed {
+            self.sc.up.kernel.features = self.kernel_features();
         }
         if !edits.is_empty() {
             self.reset_history();

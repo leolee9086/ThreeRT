@@ -217,6 +217,7 @@ impl LiveCore {
 
 
 impl LiveCore {
+    /// 仅限通用宿主。光纬的视口和所有摄影任务都不能走此路径。
     /// The kernel this frame runs. The scene's (`up.kernel`: an edit that brings a feature or a function changes it)
     /// where what a frame asks of it is made; else the one the view has, while the scene's is made on another thread
     /// (`Gpu::warm_kernel`): the frame does not wait for a compile, and what the new kernel draws (fog, a clear
@@ -489,13 +490,17 @@ impl LiveCore {
             }
         }
         self.inst_moved = false;
+        // 光纬的视口和出图始终读取当前帧数据，不缓存旧场景内核，也不按特性选择管线。
+        // 只有使用场景自定义着色器的其他 ThreeRT 宿主才走按需编译。
         if self.g.scene_independent().is_none() { self.choose_kernel(reconstruction.guides(), decoupled); }
         let g = &self.g;
-        let kernel = self.kernel.as_ref().unwrap_or(&self.sc.up.kernel);
+        let kernel = match g.scene_independent() {
+            Some(_) => &self.sc.up.kernel,
+            None => self.kernel.as_ref().unwrap_or(&self.sc.up.kernel),
+        };
         let t_submit = Instant::now();
-        let prepared = g.scene_independent();
-        let pipeline = match prepared { Some(set) => set.paths(kernel.features).clone(), None => g.pipeline(kernel, true) };
-        let pass = |name: &'static str| match prepared { Some(set) => set.pass(kernel.features, name).clone(), None => g.kernel_pass(kernel, name) };
+        let pipeline = g.pipeline(kernel, true);
+        let pass = |name: &'static str| g.kernel_pass(kernel, name);
         let guides = reconstruction.guides().then(|| pass("surface_guides"));
         // (No media pass while every medium is hidden: a pool of idle fireballs costs the frame nothing.)
         let media = kernel.features & gpu::F_MEDIA != 0 && self.sc.up.media_hidden.borrow().iter().any(|h| !h);

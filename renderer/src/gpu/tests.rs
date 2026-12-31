@@ -19,8 +19,8 @@ fn independent_scene_reuses_device_not_writable_state() -> Result<()> {
     let (x, y) = (a.scene_independent().unwrap(), b.scene_independent().unwrap());
     assert!(Arc::ptr_eq(&x.post, &y.post));
     assert_eq!(x.main, y.main);
-    assert_eq!(x.basic, y.basic);
-    assert_eq!(x.surface, y.surface);
+    assert!(std::ptr::eq(x, y), "同设备的视口与出图必须共享同一套管线");
+    assert_eq!(x.passes, y.passes);
     assert_ne!(a.no_live, b.no_live);
     assert!(b.streams.lock().unwrap().is_empty());
     b.approx ^= 1;
@@ -137,26 +137,29 @@ fn scene_independent_device_only() {
         },
     )).unwrap();
     assert!(notified);
+    assert!(gpu.has_scene_independent_pipelines());
     let set = gpu.scene_independent().unwrap();
     let _resolve = gpu.cache_resolve_pipeline();
     assert!(!gpu.base_kernel.initialized(), "场景无关管线集应跳过基础着色模块");
     assert!(gpu.fill.get().is_some() && gpu.weigh.get().is_some());
     assert!(gpu.pipelines.lock().unwrap().is_empty() && gpu.kernel_passes.lock().unwrap().is_empty());
-    eprintln!("device_only entries={} total_ms={}", set.passes.len()+3, start.elapsed().as_millis());
-    assert!(set.passes.contains_key("first_hit") && set.passes.contains_key("direct"));
-    assert_eq!(set.paths(0), &set.basic);
-    assert_eq!(set.paths(BASIC_VIEW), &set.basic);
-    assert_eq!(set.paths(F_GLASS | F_IGLASS), &set.surface);
-    assert_eq!(set.paths(F_COAT | F_TEX | F_LISTS), &set.surface);
-    assert_eq!(set.paths(SURFACE_VIEW), &set.surface);
-    for extra in [F_INTERIOR, F_FOG, F_MEDIA, F_FUNC, F_PROC, F_AERIAL] {
-        assert_eq!(set.paths(BASIC_VIEW | extra), &set.main);
+    eprintln!("device_only entries={} total_ms={}", set.passes.len()+1, start.elapsed().as_millis());
+    // 逐一核对真实入口与句柄。仅证明预建表存在不能排除帧提交时换了管线。
+    let mut entries = vec!["direct", "first_hit", "guides", "surface_guides", "media_train", "media_composite", "cache_resolve"];
+    if !gpu.merged { entries.push("finish"); }
+    if gpu.is_native_tier() { entries.extend(["direct_temporal", "indirect_temporal", "indirect_spatial"]); }
+    assert_eq!(entries.len(), set.passes.len());
+    let mut kernel = Kernel { features: 0, functions: String::new(), volume_functions: String::new(),
+        geometry_functions: String::new(), hash: 0, approx: gpu.approx };
+    for features in [0, F_TEX | F_GLASS, F_COAT | F_MIRROR | F_LISTS, F_INTERIOR | F_FOG | F_MEDIA, u32::MAX] {
+        kernel.features = features;
+        gpu.warm_kernel(&kernel, &entries, false);
+        assert!(gpu.kernel_ready(&kernel, &entries, false));
+        assert_eq!(gpu.pipeline(&kernel, true), set.main);
+        for &entry in &entries { assert_eq!(gpu.kernel_pass(&kernel, entry), set.passes[entry]); }
     }
-    if !gpu.merged {
-        assert_eq!(set.pass(BASIC_VIEW, "finish"), &set.passes["basic_finish"]);
-        assert_eq!(set.pass(F_MIRROR, "finish"), &set.passes["finish"]);
-    }
-    assert_eq!(set.pass(0, "direct"), &set.passes["direct"]);
+    assert!(gpu.pipelines.lock().unwrap().is_empty() && gpu.kernel_passes.lock().unwrap().is_empty());
+    assert!(gpu.warming.lock().unwrap().is_empty());
 }
 
 /// A package built before the kernel was WESL carries the scene library's old hash (`a * b ^ c * d`): as it is,
@@ -339,22 +342,22 @@ fn naga_valid(src: &str) {
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&m).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
 }
 
-// 通过 Naga 实际解析的字段偏移检查 CPU 和两个遍历变体的尾部布局。
+// 即使传入相反的场景标志，也必须生成同一份带完整介质路径的光纬模块。
 #[test]
 fn scene_independent_runtime_bindings() {
-    assert_eq!(BASIC_VIEW & !SURFACE_VIEW, 0);
-    assert_eq!(SURFACE_VIEW & F_SOURCE, 0);
+    let v = KernelVariant { runtime_view: true, native_tier: true, ..KernelVariant::new(true, Default::default(), 0) };
     let template = kernel_template();
-    for features in [F_INTERIOR, 0] {
-        let v = KernelVariant { runtime_view: true, native_tier: true, ..KernelVariant::new(true, Default::default(), features) };
-        let source = kernel_wgsl(&template, &v);
-        assert!(source.contains("P.execution.x") && source.contains("P.execution.y"));
-        assert!(!source.contains("override OBJECT_STRIDE"));
-        // 两种模块都要保留遮罩三角形候选，但不接收程序 AABB。
-        assert!(!source.contains("rayQueryGenerateIntersection("));
-        assert!(source.contains("rayQueryConfirmIntersection("));
-        naga_valid(&source);
+    let source = kernel_wgsl(&template, &v);
+    let all = kernel_wgsl(&template, &KernelVariant { features: u32::MAX, ..v });
+    assert!(source == all, "场景标志不得改变光纬的着色模块");
+    assert!(source.contains("P.execution.x") && source.contains("P.execution.y"));
+    for name in ["FEAT", "APPROX", "OBJECT_STRIDE"] {
+        assert!(!source.contains(&format!("override {name}")), "不允许特化 {name}");
     }
+    assert!(source.contains("fn interior_delta_factor("));
+    assert!(!source.contains("rayQueryGenerateIntersection("));
+    assert!(source.contains("rayQueryConfirmIntersection("));
+    naga_valid(&source);
 }
 
 #[test]

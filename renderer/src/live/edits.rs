@@ -847,7 +847,7 @@ impl LiveCore {
         if !changes.new_materials.is_empty() && !changes.structural {
             if self.sc.tables.add_materials(world, &changes.new_materials) {
                 self.upload_materials();
-                // (A clear coat, an unlit material: the kernel variant with it, compiled once.)
+                // 新材质可能带来首个清漆层或不受光材质，只更新运行时标记。
                 self.sc.up.kernel.features = self.kernel_features();
             } else {
                 self.fallback = Some("a new material that cannot be added in place".into());
@@ -1158,7 +1158,7 @@ impl LiveCore {
             self.weights_dirty = true;
         }
         if d.materials || changes.environment {
-            // (Fog or a background appearing, a clear coat: the kernel's variant with it, compiled once, then cached.)
+            // 光纬将雾、清漆等变化传给原管线，无须等待编译。
             self.sc.up.kernel.features = self.kernel_features();
         }
         // Lighting changed: for 45 frames the histories hold HISTORY_LIVE frames at most (`live_lighting`), and where the
@@ -1202,12 +1202,12 @@ impl LiveCore {
         built.is_ok()
     }
 
-    /// The kernel features the scene needs as it is now: what its materials and the environment ask for (edits change
-    /// them), with the structural ones the build found (textures, material functions;
-    /// `gpu::instance_features`). A new variant is compiled once, then cached.
+    /// 汇总当前材质、环境及结构标记。光纬只用这些数据决定着色计算和资源布局，
+    /// 绝不将它们作为管线选择、裁剪或编译键。
     pub(super) fn kernel_features(&self) -> u32 {
         let (textures, functions) = self.sc.fixed_features;
-        gpu::features_of(&self.sc.tables.materials, self.env.settings.features(), textures, functions, self.sc.instance_features)
+        let collect = if self.g.has_scene_independent_pipelines() { gpu::runtime_features_of } else { gpu::features_of };
+        collect(&self.sc.tables.materials, self.env.settings.features(), textures, functions, self.sc.instance_features)
     }
 
     /// The view's state from the world as it is now (`ViewState::of`: the scene's camera with its lens, depth of field
@@ -1742,7 +1742,7 @@ impl LiveCore {
     }
 
     /// The pages after textures were placed in them (`Gpu::place_texture`): every texture's rows (`info`, if one was
-    /// placed) in the texture table, the kernel's variant that samples textures, and the bind groups again where the
+    /// placed) in the texture table, the runtime texture flag, and the bind groups again where the
     /// pages (`view`) or the table are another resource now.
     pub(super) fn apply_pages(&mut self, info: Option<std::sync::Arc<Vec<[f32; 4]>>>, view: Option<wgpu::TextureView>) {
         let mut rebind = false;
@@ -1757,7 +1757,7 @@ impl LiveCore {
                 rebind = true;
             }
             self.sc.up.heap.write(&self.g.queue, Table::TexInfo, 0, bytes);
-            // (The scene's first texture: the kernel variant that samples them.)
+            // 首张贴图也只更新当前场景数据。
             self.sc.fixed_features.0 = true;
             self.sc.up.kernel.features = self.kernel_features();
         }
