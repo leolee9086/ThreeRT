@@ -494,8 +494,8 @@ impl LiveCore {
         let kernel = self.kernel.as_ref().unwrap_or(&self.sc.up.kernel);
         let t_submit = Instant::now();
         let prepared = g.scene_independent();
-        let pipeline = match prepared { Some(set) => set.main.clone(), None => g.pipeline(kernel, true) };
-        let pass = |name: &'static str| match prepared { Some(set) => set.passes[name].clone(), None => g.kernel_pass(kernel, name) };
+        let pipeline = match prepared { Some(set) => set.paths(kernel.features).clone(), None => g.pipeline(kernel, true) };
+        let pass = |name: &'static str| match prepared { Some(set) => set.pass(kernel.features, name).clone(), None => g.kernel_pass(kernel, name) };
         let guides = reconstruction.guides().then(|| pass("surface_guides"));
         // (No media pass while every medium is hidden: a pool of idle fireballs costs the frame nothing.)
         let media = kernel.features & gpu::F_MEDIA != 0 && self.sc.up.media_hidden.borrow().iter().any(|h| !h);

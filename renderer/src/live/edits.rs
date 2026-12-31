@@ -2643,6 +2643,10 @@ impl LiveCore {
     /// rebuilds the scene then. `THREERT_EDIT_REBUILD=1` always rebuilds (A/B).
     pub(super) fn edit_geometry(&mut self, world: &World, ch: &crate::world::Changes, build: &mut gpu::TopBuild) -> std::result::Result<(), String> {
         use crate::world::Kind;
+        // 新增静态模型时必须重新核算整场修饰器预算，不能把未经置换的原始三角形加进来。
+        if world.model_geometry_edit.is_some() && ch.added.iter().any(|id| matches!(world.objects.get(id).map(|o| &o.kind), Some(Kind::Model { .. }))) {
+            return Err("model geometry edit requires a shared mesh rebuild".into());
+        }
         if std::env::var("THREERT_EDIT_REBUILD").is_ok_and(|v| v == "1") {
             return Err("THREERT_EDIT_REBUILD=1".into());
         }

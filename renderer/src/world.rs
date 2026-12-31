@@ -390,6 +390,10 @@ pub fn edits_in_place(k: &Kind) -> bool {
     matches!(k, Kind::Procedural { .. } | Kind::Mesh { .. })
 }
 
+/// 宿主静态模型的网格修饰器。按去重后的 (资源, 节点集合) 应用一次，计数器由单次建场持有。
+/// 不修改全局模型缓存、其他世界或带动画的拓扑。
+pub type ModelGeometryEdit = dyn Fn(&str, &mut Vec<crate::skin::ModelTri>, &mut usize) -> Result<()> + Send + Sync;
+
 #[derive(Clone)]
 pub struct World {
     pub objects: BTreeMap<u32, Object>,
@@ -400,6 +404,7 @@ pub struct World {
     /// `set_object` and `remove`; a key's last model gone is `Changes::gone_models`, whose materials the live view
     /// retires (live/edits.rs `retire_models`).
     pub models: HashMap<String, u32>,
+    pub(crate) model_geometry_edit: Option<Arc<ModelGeometryEdit>>,
     pub geometries: HashMap<u32, Arc<Geometry>>,
     pub textures: HashMap<u32, Texture>,
     pub materials: HashMap<u32, desc::Material>,
@@ -447,6 +452,7 @@ impl Default for World {
             objects: BTreeMap::new(),
             kids: HashMap::new(),
             models: HashMap::new(),
+            model_geometry_edit: None,
             geometries: HashMap::new(),
             textures: HashMap::new(),
             materials: HashMap::new(),
@@ -519,6 +525,13 @@ fn mark_structural(c: &mut Changes, line: u32) {
 }
 
 impl World {
+
+    /// 仅在修饰器或其输入变化时设置；下一次提交重建模型共享的加速结构与发光面。
+    pub fn set_model_geometry_edit(&mut self, edit: Option<Arc<ModelGeometryEdit>>) {
+        if self.model_geometry_edit.is_none() && edit.is_none() { return; }
+        self.model_geometry_edit = edit;
+        mark_structural(&mut self.changes, line!());
+    }
 
     // ------------------------------------------------------------------------------------------ engine API
 

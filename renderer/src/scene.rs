@@ -1790,6 +1790,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         .map(|(g, _, grouped)| (*g, grouped))
         .collect();
     let mut mesh_of: HashMap<(String, Option<Vec<String>>), Option<u32>> = HashMap::new();
+    let mut edited_triangles = 0usize;
     // A posed rigid model's parts, by (model, clip): its placements share their meshes.
     let mut rigid_parts: HashMap<(String, String), std::rc::Rc<Vec<RigidPart>>> = HashMap::new();
     // What the skinning pass reads, by (model, nodes, the primitives mirrored): shared by the model's placements.
@@ -2115,7 +2116,10 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                         None => {
                             // Model-space triangles go to the pool by section, a material of the file (one BLAS),
                             // those that only emit among them (each instance has its emitters in the light list).
-                            let local = glb.triangles(Mat4::IDENTITY, nodes.as_deref(), None)?;
+                            let mut local = glb.triangles(Mat4::IDENTITY, nodes.as_deref(), None)?;
+                            if let Some(edit) = &w.model_geometry_edit {
+                                edit(&key.0, &mut local, &mut edited_triangles)?;
+                            }
                             let mut classed: [Vec<(usize, u32)>; 4] = Default::default();
                             let mut emitting: std::collections::HashSet<u32> = Default::default();
                             for (k, t) in local.iter().enumerate() {

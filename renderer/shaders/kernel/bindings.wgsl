@@ -121,7 +121,7 @@ const F_IFUNC: u32 = 268435456u; // a material function on an instanced mesh: `m
 const F_DEFORM: u32 = 1073741824u; // a mesh that deforms among the instances: its previous vertices by its record (the first hit's motion)
 const F_IGLASS: u32 = 536870912u; // glass among an instance's other sections: a shadow ray steps through it by its row (trace_hw.wgsl), a unit's walk skips it
 const F_LISTS: u32 = 134217728u; // light tiles (`lt_list_start`): a scene whose shadow-casting local lights are resampled
-@if(runtime_view) fn has(f: u32) -> bool { return (P.execution.x & f) != 0u; }
+@if(runtime_view) fn has(f: u32) -> bool { return (P.execution.x & (FEAT & f)) != 0u; }
 @if(!runtime_view) fn has(f: u32) -> bool { return (FEAT & f) != 0u; }
 
 struct Params {

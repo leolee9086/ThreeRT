@@ -86,7 +86,29 @@ pub(crate) struct SceneIndependentPipelines {
     skin: wgpu::ComputePipeline,
     pub(crate) post: std::sync::Arc<crate::live::Passes>,
     pub(crate) main: wgpu::ComputePipeline,
+    surface: wgpu::ComputePipeline,
+    basic: wgpu::ComputePipeline,
     pub(crate) passes: std::collections::HashMap<&'static str, wgpu::ComputePipeline>,
+}
+
+// 常规三角面仍可有玻璃、遮罩、清漆、镜面、IES、实例、顶点色和自发光。
+// 按能力上界编译一次，不为每个场景/材质组合编译；未知能力默认走完整版。
+const SURFACE_VIEW: u32 = F_MASKED | F_COVERAGE | F_TEX | F_GLASS | F_COAT | F_MIRROR | F_INST
+    | F_TINT | F_UNLIT | F_BACKGROUND | F_VCOLOR | F_LISTS | F_IGLASS | F_DEFORM;
+// 标准 PBR 仍支持遮罩、透射、实例与环境背景；有附加材质或灯光特性时提升到上一级。
+const BASIC_VIEW: u32 = F_MASKED | F_TEX | F_GLASS | F_INST | F_BACKGROUND;
+
+impl SceneIndependentPipelines {
+    pub(crate) fn paths(&self, features: u32) -> &wgpu::ComputePipeline {
+        if features & !BASIC_VIEW == 0 { &self.basic }
+        else if features & !SURFACE_VIEW == 0 { &self.surface }
+        else { &self.main }
+    }
+
+    pub(crate) fn pass(&self, features: u32, name: &str) -> &wgpu::ComputePipeline {
+        let entry = if name == "finish" && features & !BASIC_VIEW == 0 { "basic_finish" } else { name };
+        &self.passes[entry]
+    }
 }
 impl Gpu {
     pub(crate) fn scene_independent(&self) -> Option<&SceneIndependentPipelines> { self.scene_independent.as_ref() }
@@ -97,17 +119,26 @@ impl Gpu {
             merged: self.merged, whole_tables: self.whole_tables, guard: loop_guard_of(false),
             ..KernelVariant::new(true, self.switches, F_INTERIOR) };
         let module = compiler::builtin_module(&self.device, &self.source, &v, "scene-independent");
-        // 按实测编译成本从重到轻取用。顺序只影响调度，所有场景使用相同的入口。
-        let mut entries = vec!["main"];
-        if !self.merged { entries.push("finish"); }
+        // 内部介质栈和额外 ray query 即便运行时未命中也会占用寄存器。
+        let surface_module = compiler::builtin_module(&self.device, &self.source, &KernelVariant { features: 0, ..v }, "surface-view");
+        let mut entries = vec!["main", "surface", "basic"];
+        if !self.merged { entries.extend(["finish", "basic_finish"]); }
         entries.extend(["media_train", "direct", "guides", "surface_guides", "first_hit", "media_composite", "cache_resolve"]);
         if self.is_native_tier() { entries.extend(["direct_temporal", "indirect_temporal", "indirect_spatial"]); }
         let cache = self.cache();
         let make = |entry: &'static str| {
             let t = Instant::now();
+            let (shader, function, mask) = match entry {
+                "basic" => (&surface_module, "main", BASIC_VIEW),
+                "surface" => (&surface_module, "main", SURFACE_VIEW),
+                "basic_finish" => (&surface_module, "finish", BASIC_VIEW),
+                _ => (&module, entry, u32::MAX),
+            };
+            let constants = [("LIVE", 1.0), ("FEAT", mask as f64)];
             let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry), layout: Some(&self.pipeline_layout), module: &module, entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions { constants: &[("LIVE",1.0)], ..Default::default() }, cache,
+                label: Some(entry), layout: Some(&self.pipeline_layout),
+                module: shader, entry_point: Some(function),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() }, cache,
             });
             if std::env::var_os("THREERT_GPU_TIMING").is_some() { eprintln!("scene_independent_pipeline={entry} create_us={}", t.elapsed().as_micros()); }
             (entry, pipeline)
@@ -117,13 +148,15 @@ impl Gpu {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
         let mut passes: std::collections::HashMap<_, _> = pool.install(|| entries.into_iter().par_bridge().map(make).collect());
         let main = passes.remove("main").expect("scene-independent main");
+        let surface = passes.remove("surface").expect("scene-independent surface");
+        let basic = passes.remove("basic").expect("scene-independent basic");
         // 发光面与蒙皮可在任何编辑中出现；不能等第一个使用者触发编译。
         self.emitter_fill_pipeline();
         self.weigh_pipelines();
         let skin = self.create_skin_pipeline();
         // 后处理布局只依赖设备能力，不等首个场景，也不在视口重建时重新编译。
         let post = std::sync::Arc::new(crate::live::Passes::new(self));
-        self.scene_independent = Some(SceneIndependentPipelines { main, passes, skin, post });
+        self.scene_independent = Some(SceneIndependentPipelines { main, surface, basic, passes, skin, post });
         Ok(())
     }
 }
